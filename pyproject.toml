@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pentool-core"
+version = "0.7.0a1"
+description = "Shared core of Pentool: config, storage, API, services, modules and proxy"
+authors = [
+    {name = "Pentool Team", email = "support@pentool.pro"}
+]
+readme = "README.md"
+license = {text = "AGPL-3.0"}
+requires-python = ">=3.10"
+keywords = ["pentesting", "security", "proxy", "scanner", "intruder"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "aiohttp>=3.9.0",
+    "aiosqlite>=0.19.0",
+    "beautifulsoup4>=4.12.0",
+    "lxml>=4.9.0",
+    "cryptography>=41.0.0",
+    "pyyaml>=6.0",
+    "psutil>=5.9.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/DrXOps/pentool-core"
+Repository = "https://github.com/DrXOps/pentool-core"
+Issues = "https://github.com/DrXOps/pentool-core/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pentool*"]
+exclude = ["tests*", "docs*"]
