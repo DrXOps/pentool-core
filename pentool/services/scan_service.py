@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlencode, urlparse, urlunparse
 
-from pentool.api.scanner_api import Finding, ScannerAPI
+try:
+    from pentool.api.scanner_api import Finding, ScannerAPI
+except ImportError:  # PRO overlay absent (free/core-only install)
+    Finding = Any  # type: ignore[assignment,misc]
+    ScannerAPI = Any  # type: ignore[assignment,misc]
 from pentool.api.spider_api import SpiderAPI
 from pentool.core.event_bus import EventBus
 from pentool.core.events import (
@@ -26,6 +30,10 @@ from pentool.utils.lightpanda import is_lightpanda_available
 from pentool.utils.scope import url_in_scope
 
 logger = get_logger(__name__)
+
+SCANNER_PRO_REQUIRED_MSG = (
+    "Scanner is a PRO feature and isn't installed. Install pentool-pro or activate a PRO license."
+)
 
 
 @dataclass
@@ -56,7 +64,7 @@ class ScanConfig:
 class ScanService(BaseService):
     def __init__(
         self,
-        scanner_api: ScannerAPI,
+        scanner_api: ScannerAPI | None,
         spider_api: SpiderAPI,
         event_bus: EventBus | None = None,
         tui_loop: asyncio.AbstractEventLoop | None = None,
@@ -80,6 +88,8 @@ class ScanService(BaseService):
             logger.debug("ScanService: request_active_stop failed", exc_info=True)
 
     async def run(self, config: ScanConfig) -> list[Finding]:
+        if self._scanner is None:
+            raise RuntimeError(SCANNER_PRO_REQUIRED_MSG)
         self._stop_requested = False
         from pentool.services.custom_header import load_and_apply
 
