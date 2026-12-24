@@ -6,6 +6,8 @@ import textwrap
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from pentool.core.license import LicenseInfo
 from pentool.core.plugin_manager import (
     CURRENT_API_VERSION,
@@ -102,6 +104,7 @@ def _screen_plugin_code(name: str = "screen_plugin") -> str:
 
 class TestPluginHook:
     def test_register_screen(self):
+        pytest.importorskip("textual", reason="TUI dependency not installed in core")
         from textual.widget import Widget
 
         hook = PluginHook("test_plugin")
@@ -131,6 +134,7 @@ class TestPluginHook:
         assert len(hook._passive_checks) == 1
 
     def test_register_screen_with_hotkey(self):
+        pytest.importorskip("textual", reason="TUI dependency not installed in core")
         from textual.widget import Widget
 
         hook = PluginHook("p")
@@ -170,6 +174,7 @@ class TestPluginManagerFree:
         assert len(pm.loaded_plugins()) == 0
 
     def test_loads_screen_plugin(self, tmp_path):
+        pytest.importorskip("textual", reason="TUI dependency not installed in core")
         plugin_file = tmp_path / "screen_plugin.py"
         _write_plugin(plugin_file, _screen_plugin_code())
         pm = PluginManager()
