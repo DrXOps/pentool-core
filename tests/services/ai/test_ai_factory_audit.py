@@ -117,18 +117,16 @@ class TestBuildAiCmd:
             "tok",
         ]
 
-    def test_falls_back_to_legacy_binary_with_warning(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        monkeypatch.setattr(
-            factory.shutil,
-            "which",
-            lambda name: "/usr/bin/pentool-mcp-server" if name == "pentool-mcp-server" else None,
-        )
-        with caplog.at_level("WARNING", logger="pentool.services.ai.factory"):
-            cmd = factory._build_ai_cmd("/m.gguf")
-        assert cmd == ["/usr/bin/pentool-mcp-server", "--model", "/m.gguf"]
-        assert "legacy pentool-mcp-server" in caplog.text
+    def test_legacy_stdio_binary_is_not_a_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        checked: list[str] = []
+
+        def which(name: str) -> str | None:
+            checked.append(name)
+            return "/usr/bin/pentool-mcp-server" if name == "pentool-mcp-server" else None
+
+        monkeypatch.setattr(factory.shutil, "which", which)
+        assert factory._build_ai_cmd("/m.gguf") is None
+        assert checked == ["pentool-ml"]
 
     def test_none_when_nothing_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(factory.shutil, "which", lambda name: None)

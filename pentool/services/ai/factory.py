@@ -158,9 +158,9 @@ def _build_ai_cmd(
 ) -> list[str] | None:
     """Build the ML sidecar launch command.
 
-    Prefers `pentool-ml`, falls back to the legacy `pentool-mcp-server` binary
-    for one release (with a warning), and returns None when neither is
-    installed (caller prints `pip install pentool-ml`).
+    Uses `pentool-ml` only; returns None when it is not installed (the caller
+    prints the `pip install pentool-ml` hint). The old stdio binary is not a
+    fallback because LocalModelBackend speaks HTTP v1.
     """
     exe = shutil.which("pentool-ml")
     if exe:
@@ -168,10 +168,6 @@ def _build_ai_cmd(
         if token:
             cmd.extend(["--token", token])
         return cmd
-    legacy = shutil.which("pentool-mcp-server")
-    if legacy:
-        log.warning("AI: legacy pentool-mcp-server found; install pentool-ml (pip install pentool-ml)")
-        return [legacy, "--model", model_path]
     return None
 
 
