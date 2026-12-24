@@ -1,32 +1,10 @@
 """One AI façade for the whole app: state(), classify(), generate().
 
-Installed 2026-12-18 from the staged copy in ``pentool/ai/gateway/gateway.py``
-(design: ``pentool/ai/gateway-design.md``, acceptance tests:
-``tests/unit/services/test_ai_gateway.py``).
-
-Design constraints this file is written against (release-0.7 §2):
-
-* **The verdict rule.** ``classify()`` returns scores and hint labels only. It
-  never writes a finding and never calls ``save_findings``. A new finding can
-  only come from a deterministic check.
-* **Degradation.** With no model artefacts ``classify()`` returns None and
-  ``state()['backend']`` reports what really runs. Nothing raises out of the
-  façade: a scan must work exactly as before without ML.
-* **Local only.** No network client is imported here. The Model MCP bridge is
-  the existing loopback subprocess in ``provider.py``; nothing in this module
-  opens a socket.
-* **No new dependency.** The classifier backend is imported lazily and its
-  absence is a normal state, not an error.
-
-Step 1 (this file) wires ``state()`` and ``generate()`` over the existing
-``MCPBackend`` and leaves ``classify()`` returning None. That is deliberately a
-behaviour-preserving change: it gives the Dashboard and a future Agent MCP a
-single place to ask "what AI is available", and it can ship in 0.7 separately
-from the ML quality gate (recall ≥85 % / FP ≤5 % on an unseen app is not met
-yet — develop/ml/HANDOFF.md §8).
-
-Step 2 adds the ONNX classifier behind ``classify()``; step 3 wires it into
-injection-point ordering behind a flag. Do not merge steps 2–3 into this one.
+Design constraints:
+* The verdict rule: classify() returns scores/hint labels only and never creates findings.
+* Degradation: with no model artefacts classify() returns None and state() reports what runs.
+* Local only: no network client is imported here; the generator bridge is the loopback
+  sidecar managed by provider.py / factory.py.
 """
 
 from __future__ import annotations
@@ -45,21 +23,11 @@ class Gateway:
     def __init__(self, config: Any = None) -> None:
         self._config = config
 
-    # ── state ───────────────────────────────────────────────────────────
-
     def state(self) -> dict[str, Any]:
         """What AI is actually available right now.
 
-        Returns a dict with::
-
-            backend     'model-mcp' | 'none'   ('ml' once step 2 lands)
-            tier        'minimal'|'low'|'medium'|'high'|'ultra' | None
-            classifier  '<onnx id>' | None
-            generator_on  bool
-            model       path / model id | None
-            reason      why the state is what it is (for the CLI and logs)
-
-        Never raises: a broken config must read as "no AI", not crash a scan.
+        backend: 'ml' | 'none'; tier/classifier for the future classifier;
+        generator_on, model and reason for the CLI and logs. Never raises.
         """
         try:
             from pentool.core.config import get_config
@@ -72,18 +40,17 @@ class Gateway:
         if not enabled:
             return self._state_dict("none", reason="ai_enabled is off")
 
-        # Model MCP: a live subprocess counts; a configured-but-dead one does not.
         try:
-            from pentool.services.ai.provider import is_mcp_running
+            from pentool.services.ai.provider import is_model_running
 
-            running = bool(is_mcp_running())
+            running = bool(is_model_running())
         except Exception:  # noqa: BLE001
             running = False
 
-        model = str(getattr(config, "ai_mcp_model_path", "") or "") or None
+        model = str(getattr(config, "ai_model_path", "") or "") or None
         if running:
-            return self._state_dict("model-mcp", model=model, reason="MCP subprocess is alive")
-        return self._state_dict("none", model=model, reason="AI is enabled but the model backend is not running")
+            return self._state_dict("ml", model=model, generator_on=True, reason="local model server is alive")
+        return self._state_dict("none", model=model, reason="AI is enabled but the ML backend is not running")
 
     @staticmethod
     def _state_dict(
@@ -104,34 +71,16 @@ class Gateway:
             "reason": reason,
         }
 
-    # ── fast path: classifier ───────────────────────────────────────────
-
     async def classify(self, request: str, response: str) -> dict[str, Any] | None:
         """Score a (request, response) pair. Returns None when there is no model.
 
-        ``request`` and ``response`` MUST already be masked
-        (``develop/ml/bench/mask_payload.py`` in the PoC tree; the packaged
-        equivalent in step 2). The façade does not mask — it has no secret
-        policy of its own.
-
-        Step 1: always None. Step 2: returns
-        ``{'scores': {head: p}, 'labels': [head, ...], 'model': id, 'tier': tier}``.
-
-        The returned value is a HINT. Callers may reorder with it, explain with
-        it, or ignore it. Nothing here decides that a finding exists.
+        The returned value is a HINT. Callers may reorder with it, explain with it, or
+        ignore it; nothing here decides that a finding exists.
         """
         return None
 
-    # ── slow path: generative tasks ─────────────────────────────────────
-
     async def generate(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any] | None:
-        """Run a registered generative task through whatever backend is up.
-
-        Behaviour-preserving wrapper over the existing MCP bridge: callers that
-        used ``ensure_backend()`` + ``backend.generate(...)`` can move here
-        without a contract change. Returns None when no backend is running —
-        the same "AI is optional" contract the services already rely on.
-        """
+        """Run a registered generative task through whatever backend is up."""
         try:
             from pentool.services.ai.factory import ensure_backend
 
@@ -148,8 +97,6 @@ class Gateway:
             return None
 
 
-#: One façade per process, mirroring factory._ACTIVE_BACKEND. Kept module-level
-#: so the CLI and the TUI ask the same object.
 _GATEWAY: Gateway | None = None
 
 

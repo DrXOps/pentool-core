@@ -99,10 +99,10 @@ class Config:
     # otherwise the vertical and horizontal ones look different.
     resize_handle_thickness: int = 1
     ai_model: str = ""  # LLM model name / path (GGUF)
-    ai_mcp_host: str = "127.0.0.1"  # MCP server host
-    ai_mcp_port: int = 0  # 0 = stdio, >0 = TCP
-    ai_mcp_model_path: str = ""  # path to the GGUF file
-    ai_mcp_auto_start: bool = False  # auto-start the MCP server when pentool launches
+    ai_host: str = "127.0.0.1"  # local ML sidecar host
+    ai_port: int = 0  # 0 = auto free port, >0 = fixed TCP port
+    ai_model_path: str = ""  # path to the GGUF file
+    ai_auto_start: bool = False  # auto-start the ML sidecar when pentool launches
     # Debug — verbose logging of the scan pipeline and the AI worker
     scan_debug: bool = False  # show/hide the verbose scan output
     # Auto-Scope — add the host to Scope automatically when sending to a module
@@ -116,6 +116,39 @@ class Config:
     #: File this config was loaded from, so `save()` writes back to it instead of the
     #: default path (a `--config /tmp/run/config.yaml` run must not edit the user's file).
     _source_path: Path | None = field(default=None, init=False, repr=False, compare=False)
+
+    # ── Legacy config aliases (one release; new keys are always written) ─────
+    @property
+    def ai_mcp_host(self) -> str:
+        return self.ai_host
+
+    @ai_mcp_host.setter
+    def ai_mcp_host(self, value: str) -> None:
+        self.ai_host = value
+
+    @property
+    def ai_mcp_port(self) -> int:
+        return self.ai_port
+
+    @ai_mcp_port.setter
+    def ai_mcp_port(self, value: int) -> None:
+        self.ai_port = value
+
+    @property
+    def ai_mcp_model_path(self) -> str:
+        return self.ai_model_path
+
+    @ai_mcp_model_path.setter
+    def ai_mcp_model_path(self, value: str) -> None:
+        self.ai_model_path = value
+
+    @property
+    def ai_mcp_auto_start(self) -> bool:
+        return self.ai_auto_start
+
+    @ai_mcp_auto_start.setter
+    def ai_mcp_auto_start(self, value: bool) -> None:
+        self.ai_auto_start = value
 
     def add_observer(self, cb: ConfigObserver) -> None:
         """Subscribe to configuration changes.
@@ -229,6 +262,19 @@ class Config:
         if target.exists():
             with open(target, "r", encoding="utf-8") as f:
                 data: dict[str, Any] = yaml.safe_load(f) or {}
+            legacy_aliases = {
+                "ai_mcp_host": "ai_host",
+                "ai_mcp_port": "ai_port",
+                "ai_mcp_model_path": "ai_model_path",
+                "ai_mcp_auto_start": "ai_auto_start",
+            }
+            for old_key, new_key in legacy_aliases.items():
+                if old_key in data:
+                    if new_key not in data:
+                        data[new_key] = data.pop(old_key)
+                    else:
+                        data.pop(old_key, None)
+                    logger.warning("config: legacy key %r is deprecated; use %r", old_key, new_key)
             for key, value in data.items():
                 if hasattr(cfg, key) and not key.startswith("_"):
                     setattr(cfg, key, value)

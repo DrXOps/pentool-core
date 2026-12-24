@@ -58,7 +58,7 @@ async def test_no_model_scan_works_as_before() -> None:
 @pytest.mark.asyncio
 async def test_classify_is_none_when_ai_is_enabled_but_nothing_runs() -> None:
     """Enabled, but the backend is not alive → still None, not an exception."""
-    facade = gateway.Gateway(_config(ai_enabled=True, ai_mcp_model_path="/nope.gguf"))
+    facade = gateway.Gateway(_config(ai_enabled=True, ai_model_path="/nope.gguf"))
 
     state = facade.state()
 
@@ -96,7 +96,7 @@ def test_ml_does_not_create_findings() -> None:
 
 def test_state_never_raises() -> None:
     """A missing/broken config must read as 'no AI', not crash a scan."""
-    assert gateway.Gateway(None).state()["backend"] in {"none", "model-mcp", "ml"}
+    assert gateway.Gateway(None).state()["backend"] in {"none", "ml"}
     assert gateway.Gateway(types.SimpleNamespace()).state()["backend"] == "none"
 
 
@@ -110,7 +110,7 @@ def test_ai_off_is_off_by_default() -> None:
 
 
 def test_state_shape_is_stable() -> None:
-    """The dict keys are a contract for the Dashboard, CLI and Agent MCP."""
+    """The dict keys are a contract for the Dashboard, CLI and clients."""
     assert set(gateway.Gateway(_config(ai_enabled=False)).state()) == {
         "backend",
         "tier",

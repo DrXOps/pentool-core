@@ -1,76 +1,71 @@
-"""MCPBackend request-id / stderr-drain tests."""
+"""LocalModelBackend concurrent HTTP generate tests."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import sys
-import textwrap
 
-from pentool.services.ai.provider import MCPBackend
+import pytest
 
-FAKE_SERVER = textwrap.dedent(
-    """
-    import json, sys
-    if "--noisy" in sys.argv:
-        for i in range(5000):
-            sys.stderr.write("noise line %d\\n" % i)
-        sys.stderr.flush()
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req["id"],
-            "result": {"content": [{"type": "text", "text": json.dumps({"echo": req["id"]})}]},
-        }
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-    """
-)
+from pentool.services.ai import audit_log, provider
+from pentool.services.ai.provider import LocalModelBackend
+
+_TOKEN = "concurrent-token-never-logged"
 
 
-def _write_server(tmp_path):
-    path = tmp_path / "fake_mcp_server.py"
-    path.write_text(FAKE_SERVER, encoding="utf-8")
-    return [sys.executable, str(path)]
+class _FakeResponse:
+    def __init__(self, body: dict) -> None:
+        self.status = 200
+        self._text = json.dumps(body)
+
+    async def text(self) -> str:
+        return self._text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
 
 
-def _echo(result):
-    return json.loads(result["content"][0]["text"])["echo"]
+class _ConcurrentSession:
+    def __init__(self) -> None:
+        self.payloads: list[dict] = []
+        self.auth_headers: list[str] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def request(self, method: str, url: str, json=None, headers=None):  # noqa: A002
+        assert method == "POST" and url.endswith("/v1/generate")
+        self.payloads.append(json)
+        self.auth_headers.append(headers["Authorization"])
+        n = json["context"]["n"]
+        asyncio.get_running_loop().call_later(0, lambda: None)
+        return _FakeResponse({"ok": True, "result": {"echo": n}})
 
 
-def test_concurrent_calls_get_their_own_ids(tmp_path):
+def test_concurrent_calls_each_get_their_own_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _ConcurrentSession()
+    monkeypatch.setattr(provider.aiohttp, "ClientSession", lambda *a, **k: session)
+    monkeypatch.setattr(audit_log, "log", lambda **kwargs: None)
+    backend = LocalModelBackend(host="127.0.0.1", port=8123, token=_TOKEN)
+
     async def run():
-        backend = MCPBackend(mcp_cmd=_write_server(tmp_path))
-        assert await backend.start()
-        try:
-            r1, r2 = await asyncio.gather(
-                backend._call_tool("generate_payload", {"n": 1}),
-                backend._call_tool("generate_payload", {"n": 2}),
-            )
-            assert _echo(r1) == 1
-            assert _echo(r2) == 2
-            assert backend._req_id == 2
-            r3 = await backend._call_tool("generate_payload", {"n": 3})
-            assert _echo(r3) == 3
-            assert backend._req_id == 3
-        finally:
-            await backend.close()
+        r1, r2 = await asyncio.gather(
+            backend.generate("choose_checks", {"n": 1}),
+            backend.generate("choose_checks", {"n": 2}),
+        )
+        r3 = await backend.generate("choose_checks", {"n": 3})
+        return r1, r2, r3
 
-    asyncio.run(run())
-
-
-def test_noisy_stderr_does_not_block_response(tmp_path):
-    async def run():
-        backend = MCPBackend(mcp_cmd=_write_server(tmp_path) + ["--noisy"])
-        assert await backend.start()
-        try:
-            result = await asyncio.wait_for(backend._call_tool("generate_payload", {"n": 1}), timeout=30.0)
-            assert _echo(result) == 1
-        finally:
-            await backend.close()
-
-    asyncio.run(run())
+    r1, r2, r3 = asyncio.run(run())
+    assert r1 == {"echo": 1}
+    assert r2 == {"echo": 2}
+    assert r3 == {"echo": 3}
+    assert [p["context"]["n"] for p in session.payloads] == [1, 2, 3]
+    assert session.auth_headers == [f"Bearer {_TOKEN}"] * 3
+    assert provider._MODEL_PENDING_REQUESTS == 0

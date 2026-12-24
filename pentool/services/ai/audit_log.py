@@ -1,4 +1,4 @@
-"""JSONL audit log for MCP AI requests/responses.
+"""JSONL audit log for AI/ML requests/responses.
 
 Writes one JSON line per ``generate()`` call to
 ``~/.pentool/ai/audit.jsonl``.
@@ -107,7 +107,7 @@ def log(
 
     Args:
         task: task name (choose_checks / crawl_endpoints / ...).
-        prompt_data: data sent to the MCP (system_prompt, context, ...).
+        prompt_data: data sent to the local model backend (system_prompt, context, ...).
         raw_response: raw LLM response (text before parsing).
         parsed_response: parsed JSON (dict/list/None).
         error: error string, if there was one.

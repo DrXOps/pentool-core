@@ -202,20 +202,54 @@ class TestConfigSaveLoad:
         cfg = Config(
             ai_enabled=True,
             ai_model="test.gguf",
-            ai_mcp_host="0.0.0.0",
-            ai_mcp_port=9999,
-            ai_mcp_model_path="/models/test.gguf",
-            ai_mcp_auto_start=True,
+            ai_host="0.0.0.0",
+            ai_port=9999,
+            ai_model_path="/models/test.gguf",
+            ai_auto_start=True,
         )
         p = tmp_path / "ai_config.yaml"
         cfg.save(p)
         loaded = Config.load(p)
         assert loaded.ai_enabled is True
         assert loaded.ai_model == "test.gguf"
-        assert loaded.ai_mcp_host == "0.0.0.0"
-        assert loaded.ai_mcp_port == 9999
-        assert loaded.ai_mcp_model_path == "/models/test.gguf"
-        assert loaded.ai_mcp_auto_start is True
+        assert loaded.ai_host == "0.0.0.0"
+        assert loaded.ai_port == 9999
+        assert loaded.ai_model_path == "/models/test.gguf"
+        assert loaded.ai_auto_start is True
+        text = p.read_text(encoding="utf-8")
+        assert "ai_host:" in text and "ai_port:" in text and "ai_model_path:" in text and "ai_auto_start:" in text
+        assert "ai_mcp_" not in text
+
+    def test_legacy_ai_mcp_keys_are_aliases_with_warning(self, tmp_path: Path, caplog) -> None:
+        """Legacy ai_mcp_* YAML keys load into the new ai_* fields with a WARNING."""
+        p = tmp_path / "legacy_ai.yaml"
+        p.write_text(
+            "ai_enabled: true\n"
+            "ai_mcp_host: 0.0.0.0\n"
+            "ai_mcp_port: 8080\n"
+            "ai_mcp_model_path: /legacy/model.gguf\n"
+            "ai_mcp_auto_start: true\n",
+            encoding="utf-8",
+        )
+        with caplog.at_level("WARNING", logger="pentool.core.config"):
+            loaded = Config.load(p)
+        assert loaded.ai_host == "0.0.0.0"
+        assert loaded.ai_port == 8080
+        assert loaded.ai_model_path == "/legacy/model.gguf"
+        assert loaded.ai_auto_start is True
+        assert loaded.ai_mcp_port == 8080  # compatibility property
+        warnings = [r for r in caplog.records if "legacy key" in r.getMessage()]
+        assert len(warnings) == 4
+        assert all(r.levelname == "WARNING" for r in warnings)
+        out = tmp_path / "saved.yaml"
+        loaded.save(out)
+        saved = out.read_text(encoding="utf-8")
+        top_keys = [line.split(":", 1)[0] for line in saved.splitlines() if line and not line.startswith((" ", "-"))]
+        assert not [key for key in top_keys if key.startswith("ai_mcp_")]
+        assert "ai_port" in top_keys and "ai_model_path" in top_keys
+        reread = Config.load(out)
+        assert reread.ai_port == 8080
+        assert reread.ai_model_path == "/legacy/model.gguf"
 
 
 class TestConfigSingleton:

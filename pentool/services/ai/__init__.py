@@ -10,4 +10,4 @@ from pentool.services.ai.factory import (  # noqa: F401
     stop_ai,
 )
 from pentool.services.ai.prompts import REGISTRY, AITask  # noqa: F401
-from pentool.services.ai.provider import AIBackend, MCPBackend  # noqa: F401
+from pentool.services.ai.provider import AIBackend, LocalModelBackend  # noqa: F401

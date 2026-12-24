@@ -268,7 +268,7 @@ _register(
 # One task serves both jobs because the Recon modules build their own instruction text
 # (``pro/pentool/modules/ai_discovery/prompts.py``) and pass it through ``context``.
 # Before this task existed every Recon AI call ended with "unknown task 'discovery'",
-# MCPBackend returned None, and the AI half of Recon never produced a candidate.
+# LocalModelBackend returned None, and the AI half of Recon never produced a candidate.
 # Kept after the migration below: end users can run a PRO package older than this
 # client, and those builds still ask for the catch-all name.
 _register(

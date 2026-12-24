@@ -9,8 +9,6 @@ into a ``tmp_path`` LOGS_DIR.
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,8 +22,9 @@ from pentool.services.ai import audit_log, factory, gateway
 def _config(**overrides: object) -> SimpleNamespace:
     base: dict[str, object] = {
         "ai_enabled": True,
-        "ai_mcp_port": 0,
-        "ai_mcp_model_path": "/models/model.gguf",
+        "ai_host": "127.0.0.1",
+        "ai_port": 0,
+        "ai_model_path": "/models/model.gguf",
     }
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -35,26 +34,44 @@ class TestGetAi:
     def test_disabled_returns_none(self) -> None:
         assert factory.get_ai(_config(ai_enabled=False)) is None
 
-    def test_force_starts_even_when_disabled(self) -> None:
-        backend = factory.get_ai(_config(ai_enabled=False, ai_mcp_port=8080), _force=True)
-        assert isinstance(backend, factory.MCPBackend)
-        assert backend._mcp_cmd is None
+    def test_force_with_configured_port_returns_http_backend(self) -> None:
+        backend = factory.get_ai(_config(ai_enabled=False, ai_port=8080), _force=True)
+        assert isinstance(backend, factory.LocalModelBackend)
+        assert backend.command is None
+        assert backend.port == 8080
 
-    def test_stdio_mode_builds_command_from_explicit_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(factory, "_build_mcp_cmd", lambda path: ["built", path])
-        backend = factory.get_ai(_config(ai_mcp_model_path="/models/m.gguf"))
-        assert isinstance(backend, factory.MCPBackend)
-        assert backend._mcp_cmd == ["built", "/models/m.gguf"]
+    def test_model_mode_builds_ml_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(factory, "_free_port", lambda host: 4321)
+        monkeypatch.setattr(
+            factory,
+            "_build_ai_cmd",
+            lambda path, **kwargs: ["built", path, str(kwargs["port"])],
+        )
+        backend = factory.get_ai(_config(ai_model_path="/models/m.gguf"))
+        assert isinstance(backend, factory.LocalModelBackend)
+        assert backend.command == ["built", "/models/m.gguf", "4321"]
+        assert backend.port == 4321
+        assert backend._token
 
-    def test_stdio_mode_falls_back_to_default_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_model_mode_falls_back_to_default_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(factory, "_free_port", lambda host: 4321)
         monkeypatch.setattr(factory, "_find_default_model", lambda: "/default/m.gguf")
-        monkeypatch.setattr(factory, "_build_mcp_cmd", lambda path: ["built", path])
-        backend = factory.get_ai(_config(ai_mcp_model_path=""))
-        assert backend._mcp_cmd == ["built", "/default/m.gguf"]
+        monkeypatch.setattr(factory, "_build_ai_cmd", lambda path, **kwargs: ["built", path])
+        backend = factory.get_ai(_config(ai_model_path=""))
+        assert backend.command == ["built", "/default/m.gguf"]
 
     def test_no_model_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(factory, "_find_default_model", lambda: None)
-        assert factory.get_ai(_config(ai_mcp_model_path="")) is None
+        assert factory.get_ai(_config(ai_model_path="")) is None
+
+    def test_missing_ml_binary_returns_none_and_logs_install_hint(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(factory, "_free_port", lambda host: 4321)
+        monkeypatch.setattr(factory, "_build_ai_cmd", lambda path, **kwargs: None)
+        with caplog.at_level("ERROR", logger="pentool.services.ai.factory"):
+            assert factory.get_ai(_config(ai_model_path="/models/m.gguf")) is None
+        assert "pip install pentool-ml" in caplog.text
 
 
 class TestFindDefaultModel:
@@ -79,29 +96,43 @@ class TestFindDefaultModel:
         assert factory._find_default_model() == str(bin_file)
 
 
-class TestBuildMcpCmd:
-    def test_prefers_installed_entry_point(self, monkeypatch: pytest.MonkeyPatch) -> None:
+class TestBuildAiCmd:
+    def test_prefers_pentool_ml_with_serve_args(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            factory.shutil,
+            "which",
+            lambda name: "/usr/bin/pentool-ml" if name == "pentool-ml" else None,
+        )
+        cmd = factory._build_ai_cmd("/m.gguf", host="127.0.0.1", port=5555, token="tok")
+        assert cmd == [
+            "/usr/bin/pentool-ml",
+            "serve",
+            "--model",
+            "/m.gguf",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "5555",
+            "--token",
+            "tok",
+        ]
+
+    def test_falls_back_to_legacy_binary_with_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
         monkeypatch.setattr(
             factory.shutil,
             "which",
             lambda name: "/usr/bin/pentool-mcp-server" if name == "pentool-mcp-server" else None,
         )
-        assert factory._build_mcp_cmd("/m.gguf") == ["/usr/bin/pentool-mcp-server", "--model", "/m.gguf"]
+        with caplog.at_level("WARNING", logger="pentool.services.ai.factory"):
+            cmd = factory._build_ai_cmd("/m.gguf")
+        assert cmd == ["/usr/bin/pentool-mcp-server", "--model", "/m.gguf"]
+        assert "legacy pentool-mcp-server" in caplog.text
 
-    def test_falls_back_to_local_server_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_none_when_nothing_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(factory.shutil, "which", lambda name: None)
-        server_dir = tmp_path / "mcp_server"
-        server_dir.mkdir()
-        (server_dir / "server.py").write_text("# stub", encoding="utf-8")
-        monkeypatch.setattr(factory, "AI_MCP_DIR", server_dir)
-        assert factory._build_mcp_cmd("/m.gguf") == ["python", str(server_dir / "server.py"), "--model", "/m.gguf"]
-
-    def test_echo_stub_when_nothing_installed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(factory.shutil, "which", lambda name: None)
-        monkeypatch.setattr(factory, "AI_MCP_DIR", tmp_path / "missing")
-        cmd = factory._build_mcp_cmd("/m.gguf")
-        assert cmd[:1] == ["echo"]
-        assert "не установлен" in cmd[1]
+        assert factory._build_ai_cmd("/m.gguf") is None
 
 
 class TestRunningHelpers:
@@ -109,18 +140,18 @@ class TestRunningHelpers:
         monkeypatch.setattr(factory, "_ACTIVE_BACKEND", None)
         assert factory.is_ai_running() is False
 
-    def test_is_ai_running_true_when_mcp_process_alive(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_is_ai_running_true_when_model_process_alive(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from pentool.services.ai import provider
 
         monkeypatch.setattr(factory, "_ACTIVE_BACKEND", MagicMock())
-        monkeypatch.setattr(provider, "is_mcp_running", lambda: True)
+        monkeypatch.setattr(provider, "is_model_running", lambda: True)
         assert factory.is_ai_running() is True
 
     def test_is_ai_running_false_when_probe_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from pentool.services.ai import provider
 
         monkeypatch.setattr(factory, "_ACTIVE_BACKEND", MagicMock())
-        monkeypatch.setattr(provider, "is_mcp_running", MagicMock(side_effect=RuntimeError("probe failed")))
+        monkeypatch.setattr(provider, "is_model_running", MagicMock(side_effect=RuntimeError("probe failed")))
         assert factory.is_ai_running() is False
 
     def test_get_active_backend_returns_module_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,7 +250,7 @@ class TestEnsureBackend:
 
         backend = MagicMock()
         monkeypatch.setattr(factory, "_ACTIVE_BACKEND", backend)
-        monkeypatch.setattr(provider, "is_mcp_running", lambda: True)
+        monkeypatch.setattr(provider, "is_model_running", lambda: True)
         assert await factory.ensure_backend(_config()) is backend
 
     @pytest.mark.asyncio
@@ -229,7 +260,7 @@ class TestEnsureBackend:
         dead = MagicMock()
         restarted = MagicMock()
         monkeypatch.setattr(factory, "_ACTIVE_BACKEND", dead)
-        monkeypatch.setattr(provider, "is_mcp_running", lambda: False)
+        monkeypatch.setattr(provider, "is_model_running", lambda: False)
 
         async def fake_start(config: object, _force: bool = False) -> bool:
             factory._ACTIVE_BACKEND = restarted
@@ -294,19 +325,18 @@ class TestAiSetupHelpers:
 
 class TestInstallAiComponents:
     @pytest.mark.asyncio
-    async def test_existing_model_and_installed_server_updates_config(
+    async def test_existing_model_and_installed_ml_updates_config(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         models = tmp_path / "models"
-        mcp = tmp_path / "mcp"
         monkeypatch.setattr(factory, "AI_MODELS_DIR", models)
-        monkeypatch.setattr(factory, "AI_MCP_DIR", mcp)
-        monkeypatch.setattr(factory, "_is_mcp_server_installed", lambda: True)
+        monkeypatch.setattr(
+            factory.shutil, "which", lambda name: "/usr/bin/pentool-ml" if name == "pentool-ml" else None
+        )
         model_path = models / "lfm-2.5-350m-heretic.gguf"
         progress: list[str] = []
-        cfg = _config(ai_enabled=False, ai_mcp_model_path="")
+        cfg = _config(ai_enabled=False, ai_model_path="")
 
-        # install_ai_components creates the model dir first; pre-create the model after mkdir via wrapper
         async def fake_download(dest: Path, progress_cb: object = None) -> bool:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(b"stub")
@@ -318,100 +348,37 @@ class TestInstallAiComponents:
         assert ok is True
         assert model_path.exists()
         assert cfg.ai_enabled is True
-        assert cfg.ai_mcp_model_path == str(model_path)
-        assert progress == ["MCP-сервер уже установлен"]
+        assert cfg.ai_model_path == str(model_path)
+        assert progress == ["ML-бэкенд уже установлен"]
 
     @pytest.mark.asyncio
-    async def test_missing_server_falls_back_to_stub(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_missing_ml_prints_install_command_without_pip_install(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         models = tmp_path / "models"
         models.mkdir()
         (models / "lfm-2.5-350m-heretic.gguf").write_bytes(b"stub")
-        mcp = tmp_path / "mcp"
         monkeypatch.setattr(factory, "AI_MODELS_DIR", models)
-        monkeypatch.setattr(factory, "AI_MCP_DIR", mcp)
-        monkeypatch.setattr(factory, "_is_mcp_server_installed", lambda: False)
-        pip = MagicMock(return_value=False)
-        monkeypatch.setattr(factory, "_try_pip_install_mcp_server", pip)
+        monkeypatch.setattr(factory.shutil, "which", lambda name: None)
         progress: list[str] = []
-        cfg = _config(ai_enabled=False, ai_mcp_model_path="")
+        cfg = _config(ai_enabled=False, ai_model_path="")
 
         ok = await factory.install_ai_components(cfg, progress_cb=progress.append)
 
-        assert ok is True
-        pip.assert_called_once_with()
-        server_py = mcp / "server.py"
-        assert server_py.exists()
-        assert b"def handle_request" in server_py.read_bytes()
-        assert any("Установка MCP-сервера" in msg for msg in progress)
-        assert cfg.ai_mcp_model_path == str(models / "lfm-2.5-350m-heretic.gguf")
-
-    def test_stub_is_not_overwritten_when_present(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        mcp = tmp_path / "mcp"
-        mcp.mkdir()
-        server_py = mcp / "server.py"
-        server_py.write_text("# hand-written server", encoding="utf-8")
-        monkeypatch.setattr(factory, "AI_MCP_DIR", mcp)
-
-        factory._ensure_mcp_server_stub()
-
-        assert server_py.read_text(encoding="utf-8") == "# hand-written server"
-
-    @pytest.mark.asyncio
-    async def test_pip_install_success_skips_stub(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        models = tmp_path / "models"
-        models.mkdir()
-        (models / "lfm-2.5-350m-heretic.gguf").write_bytes(b"stub")
-        mcp = tmp_path / "mcp"
-        monkeypatch.setattr(factory, "AI_MODELS_DIR", models)
-        monkeypatch.setattr(factory, "AI_MCP_DIR", mcp)
-        monkeypatch.setattr(factory, "_is_mcp_server_installed", lambda: False)
-        monkeypatch.setattr(factory, "_try_pip_install_mcp_server", lambda: True)
-        cfg = _config(ai_enabled=False, ai_mcp_model_path="")
-
-        assert await factory.install_ai_components(cfg) is True
-        assert not (mcp / "server.py").exists()
-        assert cfg.ai_enabled is True
+        assert ok is False
+        assert any("pip install pentool-ml" in msg for msg in progress)
+        assert cfg.ai_enabled is False
+        assert not (tmp_path / "mcp").exists()
 
     @pytest.mark.asyncio
     async def test_download_failure_returns_false(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(factory, "AI_MODELS_DIR", tmp_path / "models")
-        monkeypatch.setattr(factory, "AI_MCP_DIR", tmp_path / "mcp")
         monkeypatch.setattr(factory, "_download_gguf", AsyncMock(return_value=False))
-        cfg = _config(ai_enabled=False, ai_mcp_model_path="")
+        cfg = _config(ai_enabled=False, ai_model_path="")
 
         assert await factory.install_ai_components(cfg) is False
         assert cfg.ai_enabled is False
-        assert cfg.ai_mcp_model_path == ""
-
-
-class TestMcpServerProbes:
-    def test_is_mcp_server_installed_true_when_entry_point_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(factory.shutil, "which", lambda name: "/usr/bin/pentool-mcp-server")
-        assert factory._is_mcp_server_installed() is True
-
-    def test_is_mcp_server_installed_false_when_absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(factory.shutil, "which", lambda name: None)
-        assert factory._is_mcp_server_installed() is False
-
-    def test_pip_install_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        run = MagicMock(return_value=SimpleNamespace(returncode=0))
-        monkeypatch.setattr(subprocess, "run", run)
-
-        assert factory._try_pip_install_mcp_server() is True
-
-        args = run.call_args.args[0]
-        assert args[:4] == [sys.executable, "-m", "pip", "install"]
-        assert "pentool-mcp-server>=0.1.0" in args
-        assert run.call_args.kwargs["timeout"] == 120
-        assert run.call_args.kwargs["check"] is False
-
-    def test_pip_install_nonzero_exit_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(subprocess, "run", MagicMock(return_value=SimpleNamespace(returncode=1)))
-        assert factory._try_pip_install_mcp_server() is False
-
-    def test_pip_install_exception_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(subprocess, "run", MagicMock(side_effect=OSError("pip missing")))
-        assert factory._try_pip_install_mcp_server() is False
+        assert cfg.ai_model_path == ""
 
 
 class TestDownloadGguf:
@@ -535,7 +502,7 @@ class TestGateway:
     def test_state_probe_error_reads_as_not_running(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from pentool.services.ai import provider
 
-        monkeypatch.setattr(provider, "is_mcp_running", MagicMock(side_effect=RuntimeError("probe failed")))
+        monkeypatch.setattr(provider, "is_model_running", MagicMock(side_effect=RuntimeError("probe failed")))
 
         state = gateway.Gateway(_config()).state()
 
@@ -546,13 +513,14 @@ class TestGateway:
     def test_state_reports_live_model_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from pentool.services.ai import provider
 
-        monkeypatch.setattr(provider, "is_mcp_running", lambda: True)
+        monkeypatch.setattr(provider, "is_model_running", lambda: True)
 
         state = gateway.Gateway(_config()).state()
 
-        assert state["backend"] == "model-mcp"
+        assert state["backend"] == "ml"
         assert state["model"] == "/models/model.gguf"
-        assert state["reason"] == "MCP subprocess is alive"
+        assert state["reason"] == "local model server is alive"
+        assert "MCP" not in state["reason"]
 
     @pytest.mark.asyncio
     async def test_generate_returns_none_when_backend_factory_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:

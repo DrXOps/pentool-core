@@ -1,6 +1,6 @@
 """Guard: every AI task the code asks for exists in the prompt registry.
 
-Why: ``MCPBackend.generate`` looks the task up in ``REGISTRY`` and returns ``None`` for
+Why: ``LocalModelBackend.generate`` looks the task up in ``REGISTRY`` and returns ``None`` for
 an unknown name. Nothing failed loudly, so Recon spent months calling
 ``generate("discovery", ...)`` for a task that was never registered — the AI half of
 Recon silently produced zero candidates. A string literal is checkable, so it is
