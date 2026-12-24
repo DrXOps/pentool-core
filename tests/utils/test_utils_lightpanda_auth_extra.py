@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import builtins
-import types
 from pathlib import Path
 
 import pytest
@@ -75,11 +74,11 @@ def test_find_lightpanda_binary_env_path_and_dedup(monkeypatch, tmp_path):
 
 
 def test_detect_arch_and_decline_marker(monkeypatch, fake_home):
-    monkeypatch.setattr(lp.os, "uname", lambda: types.SimpleNamespace(machine="x86_64"), raising=False)
+    monkeypatch.setattr(lp.platform, "machine", lambda: "x86_64")
     assert lp._detect_arch() == "x86_64"
-    monkeypatch.setattr(lp.os, "uname", lambda: types.SimpleNamespace(machine="AARCH64"), raising=False)
+    monkeypatch.setattr(lp.platform, "machine", lambda: "AARCH64")
     assert lp._detect_arch() == "aarch64"
-    monkeypatch.setattr(lp.os, "uname", lambda: types.SimpleNamespace(machine="arm64"), raising=False)
+    monkeypatch.setattr(lp.platform, "machine", lambda: "arm64")
     assert lp._detect_arch() == "aarch64"
 
     assert lp.install_declined() is False
@@ -97,6 +96,7 @@ def test_detect_arch_and_decline_marker(monkeypatch, fake_home):
 
 
 def test_ensure_with_consent_paths(monkeypatch, capsys):
+    monkeypatch.setattr(lp.sys, "platform", "linux")
     monkeypatch.setattr(lp, "find_lightpanda_binary", lambda: "/usr/bin/lightpanda")
     assert lp.ensure_lightpanda_with_consent() is True
 
@@ -163,6 +163,7 @@ def test_ensure_installed_sync_paths(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ensure_installed_download_success_and_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(lp.sys, "platform", "linux")
     monkeypatch.setattr(lp, "find_lightpanda_binary", lambda: "/bin/lightpanda")
     assert await lp.ensure_lightpanda_installed() is True
 

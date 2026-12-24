@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import platform
 import shutil
 import sys
 from pathlib import Path
@@ -40,7 +41,11 @@ _INSTALL_HINTS = (
 
 
 def find_lightpanda_binary() -> str | None:
-    """Locate a usable `lightpanda` executable, or None if not installed."""
+    """Locate a usable `lightpanda` executable, or None if not installed.
+
+    Safe on Windows/macOS: ``Path.expanduser`` can raise when HOME/USERPROFILE
+    is missing, so unusable candidates are skipped instead of crashing.
+    """
     candidates: list[str] = []
     env_bin = os.environ.get("LIGHTPANDA_BIN")
     if env_bin:
@@ -48,15 +53,24 @@ def find_lightpanda_binary() -> str | None:
     on_path = shutil.which("lightpanda")
     if on_path:
         candidates.append(on_path)
-    candidates.extend(str(Path(h).expanduser()) for h in _INSTALL_HINTS)
+    candidates.extend(_INSTALL_HINTS)
     seen = set()
     for c in candidates:
-        if not c or c in seen:
+        if not c:
             continue
-        seen.add(c)
-        p = Path(c)
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
+        try:
+            p = Path(c).expanduser()
+        except (RuntimeError, OSError):
+            continue
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                return key
+        except OSError:
+            continue
     return None
 
 
@@ -76,12 +90,36 @@ _LIGHTPANDA_URL_TEMPLATE = (
 
 
 def _detect_arch() -> str:
-    """Return the architecture part of the Lightpanda release asset name."""
-    arch = "x86_64"  # default
-    machine = os.uname().machine.lower()
+    """Return the architecture part of the Lightpanda release asset name.
+
+    Uses ``platform.machine()`` (works on Windows/macOS/Linux) instead of
+    ``os.uname()``, which is absent on Windows and reports the host kernel on
+    some platforms.
+    """
+    machine = platform.machine().lower()
     if machine in ("aarch64", "arm64"):
-        arch = "aarch64"
-    return arch
+        return "aarch64"
+    return "x86_64"
+
+
+def platform_supported() -> bool:
+    """Lightpanda release assets are Linux-only; other OSes use HTTP fallback."""
+    return sys.platform.startswith("linux")
+
+
+def unavailable_platform_message() -> str:
+    """Honest message for non-Linux hosts (no download attempt)."""
+    return (
+        "JS rendering is available in Linux/WSL only; on Windows/macOS pentool uses "
+        "plain HTTP fallback (browser: unavailable (platform))."
+    )
+
+
+def download_url() -> str | None:
+    """Release URL for this platform/arch, or None when the platform is unsupported."""
+    if not platform_supported():
+        return None
+    return _LIGHTPANDA_URL_TEMPLATE.format(arch=_detect_arch())
 
 
 def _decline_marker() -> Path:
@@ -119,6 +157,12 @@ def ensure_lightpanda_with_consent(auto_yes: bool = False) -> bool:
     """
     if find_lightpanda_binary() is not None:
         return True
+
+    if not platform_supported():
+        message = unavailable_platform_message()
+        logger.info("lightpanda: %s", message)
+        print(f"  ! {message}", file=sys.stderr, flush=True)
+        return False
 
     if not auto_yes and install_declined():
         logger.info("lightpanda: download previously declined — using HTTP fallback")
@@ -187,12 +231,20 @@ async def ensure_lightpanda_installed(force: bool = False) -> bool:
     if not force and find_lightpanda_binary() is not None:
         return True
 
+    if not platform_supported():
+        message = unavailable_platform_message()
+        logger.info("lightpanda: %s", message)
+        print(f"  ! {message}", file=sys.stderr, flush=True)
+        return False
+
     dest_dir = Path.home() / ".local" / "bin"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / "lightpanda"
 
     arch = _detect_arch()
-    url = _LIGHTPANDA_URL_TEMPLATE.format(arch=arch)
+    url = download_url()
+    if url is None:
+        return False
 
     logger.info("Lightpanda not found — downloading %s …", url)
     print(f"  ↻ Downloading Lightpanda {_LIGHTPANDA_VERSION} ({arch})…", file=sys.stderr, flush=True)

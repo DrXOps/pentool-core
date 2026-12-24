@@ -16,6 +16,7 @@ from pentool.utils import lightpanda
 def isolated(monkeypatch, tmp_path):
     """Isolates the decline marker and stubs out binary install/lookup."""
     marker = tmp_path / "lightpanda-declined"
+    monkeypatch.setattr(lightpanda.sys, "platform", "linux")
     monkeypatch.setattr(lightpanda, "_decline_marker", lambda: marker)
     monkeypatch.setattr(lightpanda, "find_lightpanda_binary", lambda: None)
 

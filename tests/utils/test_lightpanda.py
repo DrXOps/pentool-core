@@ -10,9 +10,15 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from pentool.utils.lightpanda import (
+    _detect_arch,
+    download_url,
+    ensure_lightpanda_installed,
+    ensure_lightpanda_with_consent,
     find_lightpanda_binary,
     is_lightpanda_available,
     lightpanda_fetch_html,
+    platform_supported,
+    unavailable_platform_message,
 )
 
 
@@ -134,6 +140,143 @@ class TestFetchHtml:
         ):
             html = await lightpanda_fetch_html("http://example.com")
         assert isinstance(html, str)
+
+
+class TestCrossPlatformPolicy:
+    def test_detect_arch_uses_platform_machine(self):
+        with patch("pentool.utils.lightpanda.platform.machine", return_value="x86_64"):
+            assert _detect_arch() == "x86_64"
+        with patch("pentool.utils.lightpanda.platform.machine", return_value="AMD64"):
+            assert _detect_arch() == "x86_64"
+        with patch("pentool.utils.lightpanda.platform.machine", return_value="arm64"):
+            assert _detect_arch() == "aarch64"
+        with patch("pentool.utils.lightpanda.platform.machine", return_value="aarch64"):
+            assert _detect_arch() == "aarch64"
+
+    def test_platform_supported_only_linux(self):
+        with patch("pentool.utils.lightpanda.sys.platform", "linux"):
+            assert platform_supported() is True
+        for other in ("win32", "darwin", "freebsd"):
+            with patch("pentool.utils.lightpanda.sys.platform", other):
+                assert platform_supported() is False
+                assert "unavailable (platform)" in unavailable_platform_message()
+                assert "Linux/WSL" in unavailable_platform_message()
+                assert "plain HTTP" in unavailable_platform_message()
+
+    def test_download_url_linux_only(self):
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "linux"),
+            patch("pentool.utils.lightpanda.platform.machine", return_value="x86_64"),
+        ):
+            url = download_url()
+            assert url is not None
+            assert url.endswith("/0.3.7/lightpanda-x86_64-linux")
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "linux"),
+            patch("pentool.utils.lightpanda.platform.machine", return_value="arm64"),
+        ):
+            assert download_url().endswith("/lightpanda-aarch64-linux")  # type: ignore[union-attr]
+        for other in ("win32", "darwin"):
+            with patch("pentool.utils.lightpanda.sys.platform", other):
+                assert download_url() is None
+
+    def test_find_binary_windows_safe(self):
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "win32"),
+            patch.dict("os.environ", {}, clear=True),
+            patch("pentool.utils.lightpanda.shutil.which", return_value=None),
+            patch.object(Path, "is_file", return_value=False),
+        ):
+            assert find_lightpanda_binary() is None
+
+    def test_non_linux_consent_does_not_prompt_or_download(self, tmp_path, capsys):
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "win32"),
+            patch("pentool.utils.lightpanda.find_lightpanda_binary", return_value=None),
+            patch("pentool.utils.lightpanda.Path.home", return_value=tmp_path),
+            patch("builtins.input", side_effect=AssertionError("must not prompt on unsupported platform")),
+            patch("urllib.request.urlopen", side_effect=AssertionError("must not download on unsupported platform")),
+        ):
+            assert ensure_lightpanda_with_consent(auto_yes=False) is False
+        err = capsys.readouterr().err
+        assert "unavailable (platform)" in err
+        assert "Linux/WSL" in err
+        assert "plain HTTP" in err
+        assert "https://" not in err
+        assert not (tmp_path / ".config" / "pentool" / "lightpanda-declined").exists()
+
+    async def test_non_linux_install_returns_false_without_url(self, capsys):
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "darwin"),
+            patch("pentool.utils.lightpanda.find_lightpanda_binary", return_value=None),
+            patch("urllib.request.urlopen", side_effect=AssertionError("must not download on macOS")),
+        ):
+            assert await ensure_lightpanda_installed(force=True) is False
+        err = capsys.readouterr().err
+        assert "unavailable (platform)" in err
+        assert "https://" not in err
+
+    async def test_linux_download_with_mocked_network(self, tmp_path, capsys):
+        payload = b"x" * 5_000_000
+
+        class _FakeResponse:
+            headers = {"Content-Length": str(len(payload))}
+
+            def __init__(self) -> None:
+                self._offset = 0
+
+            def read(self, size: int = -1) -> bytes:
+                if self._offset >= len(payload):
+                    return b""
+                chunk = payload[self._offset : self._offset + size]
+                self._offset += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=60):
+            seen_urls.append(req.full_url)
+            return _FakeResponse()
+
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "linux"),
+            patch("pentool.utils.lightpanda.platform.machine", return_value="x86_64"),
+            patch("pentool.utils.lightpanda.find_lightpanda_binary", return_value=None),
+            patch("pentool.utils.lightpanda.Path.home", return_value=tmp_path),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            assert await ensure_lightpanda_installed(force=True) is True
+        dest = tmp_path / ".local" / "bin" / "lightpanda"
+        assert dest.is_file()
+        assert dest.stat().st_size == len(payload)
+        assert seen_urls == ["https://github.com/lightpanda-io/browser/releases/download/0.3.7/lightpanda-x86_64-linux"]
+        assert "installed" in capsys.readouterr().err
+
+    def test_linux_consent_auto_yes_calls_installer(self):
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "linux"),
+            patch("pentool.utils.lightpanda.find_lightpanda_binary", return_value=None),
+            patch("pentool.utils.lightpanda.ensure_lightpanda_installed_sync", return_value=True) as install_mock,
+        ):
+            assert ensure_lightpanda_with_consent(auto_yes=True) is True
+            install_mock.assert_called_once_with()
+
+    def test_linux_no_tty_does_not_download(self, capsys):
+        with (
+            patch("pentool.utils.lightpanda.sys.platform", "linux"),
+            patch("pentool.utils.lightpanda.find_lightpanda_binary", return_value=None),
+            patch("pentool.utils.lightpanda.install_declined", return_value=False),
+            patch("pentool.utils.lightpanda.sys.stdin.isatty", return_value=False),
+            patch("urllib.request.urlopen", side_effect=AssertionError("no download without TTY")),
+        ):
+            assert ensure_lightpanda_with_consent(auto_yes=False) is False
+        assert "plain HTTP fallback" in capsys.readouterr().err
 
 
 class TestFetchHtmlIntegration:
