@@ -28,6 +28,17 @@ except ModuleNotFoundError:  # pragma: no cover - core CI only
     pytest.skip("PRO tree not checked out", allow_module_level=True)
 
 
+@pytest.fixture(autouse=True)
+def _no_form_fetch(monkeypatch):
+    """Keep these SiteMap tests offline: form fetching is covered separately."""
+    from pentool.services.scan_service import ScanService
+
+    async def _empty(self, config, urls, auth_headers, http_client=None):
+        return []
+
+    monkeypatch.setattr(ScanService, "_extract_forms_from_targets", _empty)
+
+
 def _service(spider=None):
     scanner_api = AsyncMock()
     scanner_api.run_active_on_requests = AsyncMock(return_value=[])

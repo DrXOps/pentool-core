@@ -45,6 +45,41 @@ async def test_send_basic_and_response():
 
 
 @pytest.mark.asyncio
+async def test_send_preserves_all_set_cookie_headers():
+    from multidict import CIMultiDict
+
+    cookies = CIMultiDict(
+        [
+            ("Set-Cookie", "security=impossible; path=/; HttpOnly"),
+            ("Set-Cookie", "PHPSESSID=first; path=/"),
+            ("Set-Cookie", "PHPSESSID=latest; path=/"),
+        ]
+    )
+    session = _fake_session(_fake_resp(headers=cookies))
+    client = HTTPClient()
+    client._session = session
+    parsed = await client.send(ParsedRequest(method="GET", url="http://x/login.php", headers={}))
+    assert parsed.set_cookies == [
+        "security=impossible; path=/; HttpOnly",
+        "PHPSESSID=first; path=/",
+        "PHPSESSID=latest; path=/",
+    ]
+    assert parsed.headers["Set-Cookie"] == "security=impossible; path=/; HttpOnly"
+
+
+@pytest.mark.asyncio
+async def test_send_preserves_set_cookie_list_from_plain_headers():
+    class _Headers(dict):
+        pass
+
+    session = _fake_session(_fake_resp(headers=_Headers({"set-cookie": ["a=1; path=/", "PHPSESSID=abc; path=/"]})))
+    client = HTTPClient()
+    client._session = session
+    parsed = await client.send(ParsedRequest(method="GET", url="http://x/login.php", headers={}))
+    assert parsed.set_cookies == ["a=1; path=/", "PHPSESSID=abc; path=/"]
+
+
+@pytest.mark.asyncio
 async def test_send_strips_hop_by_hop_headers():
     session = _fake_session(_fake_resp())
     client = HTTPClient()

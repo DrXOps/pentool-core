@@ -424,17 +424,18 @@ async def test_build_session_headers_success_rotation_cache_and_close_error(monk
 
 @pytest.mark.asyncio
 async def test_build_session_headers_no_cookie_and_error_paths():
-    # No CSRF token and no Set-Cookie: cookie fragment only from extra fragment.
+    # No Set-Cookie/session: an empty Cookie must NOT be reported as success,
+    # even when extra_cookie_fragment is present.
     fake = _FakeHttp([_resp(200, {}, ""), _resp(200, {}, ""), _resp(200, {}, "")])
-    headers = await auth_login.build_session_headers(
-        url="https://app.test",
-        username="u",
-        password="p",
-        extra_cookie_fragment="security=low",
-        use_cache=False,
-        http_client=fake,
-    )
-    assert headers == {"Cookie": "security=low"}
+    with pytest.raises(RuntimeError, match="no session cookie"):
+        await auth_login.build_session_headers(
+            url="https://app.test",
+            username="u",
+            password="p",
+            extra_cookie_fragment="security=low",
+            use_cache=False,
+            http_client=fake,
+        )
     assert "user_token" not in fake.requests[1].body
 
     # Non-200/302 login GET fails fast.

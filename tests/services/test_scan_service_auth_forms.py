@@ -1,0 +1,249 @@
+"""Core auth/session, form extraction and crawl-cache merge tests for ScanService.
+
+These tests run without the PRO scanner_api overlay: ScanService accepts any
+scanner double with configure_engine/run_active_on_requests/save_findings.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from pentool.api.spider_api import SpiderAPI
+from pentool.core.event_bus import EventBus
+from pentool.modules.spider import FormField, SpiderEndpoint, SpiderForm, SpiderResult
+from pentool.services.scan_service import ScanConfig, ScanService
+from pentool.utils.parser import ParsedRequest, ParsedResponse
+
+
+class _FakeScanner:
+    def __init__(self) -> None:
+        self.last_oob_interaction_id = 0
+        self.configured: dict = {}
+        self.seed_requests: list = []
+        self.saved: list | None = None
+
+    def configure_engine(self, **kwargs) -> None:
+        self.configured = kwargs
+
+    async def run_active_on_requests(self, **kwargs):
+        self.seed_requests = list(kwargs.get("seed_requests", []))
+        return []
+
+    async def save_findings(self, findings) -> None:
+        self.saved = findings
+
+    def request_active_stop(self) -> None:
+        pass
+
+    def get_findings(self, *args, **kwargs):
+        return []
+
+
+class _FakeSpider:
+    def __init__(self, result: SpiderResult | None = None, order: list | None = None) -> None:
+        self.result = result or SpiderResult(base_url="https://lab.test/", pages=[])
+        self.calls: list[tuple] = []
+        self.order = order if order is not None else []
+        self.stopped = False
+
+    async def crawl(self, base_url, **kwargs):
+        self.calls.append((base_url, kwargs))
+        self.order.append("crawl")
+        return self.result
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class _FakeHttpClient:
+    def __init__(self, pages: dict[str, str] | None = None, *, fail: bool = False) -> None:
+        self.pages = pages or {}
+        self.fail = fail
+        self.requests: list[ParsedRequest] = []
+        self.closed = 0
+
+    async def send(self, request: ParsedRequest) -> ParsedResponse:
+        self.requests.append(request)
+        if self.fail:
+            raise OSError("http unavailable")
+        body = self.pages.get(request.url, "")
+        return ParsedResponse(
+            status=200,
+            reason="OK",
+            headers={"Content-Type": "text/html"},
+            body=body,
+        )
+
+    async def close(self) -> None:
+        self.closed += 1
+
+
+def _service(spider: _FakeSpider | None = None) -> tuple[ScanService, _FakeScanner, _FakeSpider]:
+    scanner = _FakeScanner()
+    fake_spider = spider or _FakeSpider()
+    service = ScanService(scanner, fake_spider, EventBus())
+    return service, scanner, fake_spider
+
+
+def _no_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SpiderAPI, "get_cached_result", MagicMock(return_value=None))
+    monkeypatch.setattr(SpiderAPI, "has_cached_result", MagicMock(return_value=False))
+
+
+@pytest.mark.asyncio
+async def test_auto_login_runs_before_crawl_and_auth_headers_reach_seed_and_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+    spider = _FakeSpider(order=order)
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+
+    async def fake_login(**kwargs):
+        order.append("login")
+        return {"Cookie": "PHPSESSID=sess"}
+
+    monkeypatch.setattr("pentool.utils.auth_login.build_session_headers", fake_login)
+    service, scanner, _ = _service(spider)
+    seed = ParsedRequest(method="GET", url="https://lab.test/seed", headers={"Cookie": ""})
+    config = ScanConfig(
+        targets=["https://lab.test/"],
+        seed_requests=[seed],
+        auto_login=True,
+        login=("u", "p"),
+        reuse_sitemap=False,
+    )
+
+    await service.run(config)
+
+    assert order == ["login", "crawl"], "auto-login must run before the crawl/collection"
+    assert spider.calls and spider.calls[0][1]["extra_headers"].get("Cookie") == "PHPSESSID=sess"
+    assert seed.headers["Cookie"] == "PHPSESSID=sess", "seed request must carry the session cookie"
+    assert scanner.seed_requests
+    assert all(req.headers.get("Cookie") == "PHPSESSID=sess" for req in scanner.seed_requests)
+
+
+@pytest.mark.asyncio
+async def test_html_forms_from_target_responses_become_post_seeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = "https://lab.test/vulnerabilities/exec/"
+    html = (
+        '<form method="post" action="/vulnerabilities/exec/">'
+        '<input type="text" name="ip" value="127.0.0.1">'
+        '<input type="submit" name="Submit" value="Submit">'
+        "</form>"
+    )
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient(pages={target: html})
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+    seed = ParsedRequest(method="GET", url=target, headers={"Cookie": "PHPSESSID=sess"})
+    config = ScanConfig(targets=[target], seed_requests=[seed], reuse_sitemap=False)
+
+    await service.run(config)
+
+    fetch_req = next(req for req in http.requests if req.url == target)
+    assert fetch_req.headers.get("Cookie") == "PHPSESSID=sess"
+    posts = [req for req in scanner.seed_requests if req.method == "POST"]
+    assert len(posts) == 1
+    post = posts[0]
+    assert post.url == target
+    assert post.headers.get("Cookie") == "PHPSESSID=sess"
+    assert "ip=127.0.0.1" in post.body
+    assert "Submit=Submit" in post.body
+    assert any(req.method == "GET" and req.url == target for req in scanner.seed_requests)
+
+
+@pytest.mark.asyncio
+async def test_cached_crawl_merges_explicit_targets_forms_and_filters_junk(monkeypatch: pytest.MonkeyPatch) -> None:
+    cached = SpiderResult(
+        base_url="https://lab.test/",
+        pages=["https://lab.test/cached"],
+        forms=[
+            SpiderForm(
+                action="https://lab.test/post",
+                method="POST",
+                fields=[FormField(name="q", type="text", value="x")],
+            )
+        ],
+        endpoints=[
+            SpiderEndpoint(url="https://lab.test//api.ipinfodb.com/v3/{id}/"),
+            SpiderEndpoint(url="https://evil.test/ext"),
+            SpiderEndpoint(url="https://lab.test/api/ok"),
+        ],
+    )
+    monkeypatch.setattr(SpiderAPI, "get_cached_result", MagicMock(return_value=cached))
+    monkeypatch.setattr(SpiderAPI, "has_cached_result", MagicMock(return_value=False))
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+
+    def _crawl_must_not_run(self, base_url, **kwargs):
+        raise AssertionError("cached crawl should be merged without re-crawling")
+
+    monkeypatch.setattr(SpiderAPI, "crawl", _crawl_must_not_run)
+    service, scanner, spider = _service()
+    explicit = [
+        "https://lab.test/",
+        "https://lab.test/rest/products/search?q=apple",
+        "https://lab.test/ftp/package.json.bak%00.md",
+    ]
+    config = ScanConfig(targets=explicit, reuse_sitemap=False)
+
+    await service.run(config)
+
+    urls = [req.url for req in scanner.seed_requests]
+    for target in explicit:
+        assert target in urls, f"explicit target dropped by cached crawl: {target}"
+    assert "https://lab.test/cached" in urls
+    assert "https://lab.test/post" in urls
+    assert not any("api.ipinfodb" in url for url in urls)
+    assert not any("evil.test" in url for url in urls)
+    posts = [req for req in scanner.seed_requests if req.method == "POST"]
+    assert any(req.url == "https://lab.test/post" for req in posts)
+    assert spider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_sitemap_queryless_duplicate_targets_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    service, _scanner, _spider = _service()
+    monkeypatch.setattr(
+        service,
+        "_sitemap_targets_for",
+        AsyncMock(
+            return_value=(
+                [
+                    "https://lab.test/vuln/",
+                    "https://lab.test/vuln/?id=1",
+                    "https://lab.test/",
+                ],
+                [],
+            )
+        ),
+    )
+    config = ScanConfig(
+        targets=["https://lab.test/", "https://lab.test/vuln/?id=1"],
+        reuse_sitemap=True,
+    )
+
+    targets, _forms = await service._collect_targets(config)
+
+    assert targets == ["https://lab.test/", "https://lab.test/vuln/?id=1"]
+    assert "https://lab.test/vuln/" not in targets
+
+
+@pytest.mark.asyncio
+async def test_empty_auto_login_cookie_is_rejected_with_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "pentool.utils.auth_login.build_session_headers",
+        AsyncMock(return_value={"Cookie": ""}),
+    )
+    service, _scanner, _spider = _service()
+    logs: list[str] = []
+    service._log = logs.append
+
+    await service._try_auto_login(ScanConfig(targets=["https://lab.test/"], login=("u", "p")))
+
+    assert service._auth_headers == {}
+    assert any("empty session cookie" in line for line in logs)

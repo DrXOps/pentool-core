@@ -49,6 +49,9 @@ class ParsedResponse:
     http_version: str = "HTTP/1.1"
     # Raw body bytes — used during proxying to avoid re-encoding
     _raw_body: bytes | None = field(default=None, repr=False, compare=False)
+    # All Set-Cookie header values, in wire order (HTTPClient preserves them
+    # here because ``headers`` is a plain dict and collapses duplicates).
+    set_cookies: list[str] = field(default_factory=list)
 
 
 def response_raw_from_parsed(resp: ParsedResponse) -> str:
@@ -172,6 +175,7 @@ def parse_http_response(raw: str) -> ParsedResponse:
     reason = parts[2] if len(parts) > 2 else ""
 
     headers: dict[str, str] = {}
+    set_cookies: list[str] = []
     for line in lines[1:]:
         line = line.strip()
         if not line:
@@ -179,6 +183,8 @@ def parse_http_response(raw: str) -> ParsedResponse:
         if ":" in line:
             key, _, value = line.partition(":")
             headers[key.strip()] = value.strip()
+            if key.strip().lower() == "set-cookie":
+                set_cookies.append(value.strip())
 
     return ParsedResponse(
         status=status,
@@ -186,6 +192,7 @@ def parse_http_response(raw: str) -> ParsedResponse:
         headers=headers,
         body=body,
         http_version=http_version,
+        set_cookies=set_cookies,
     )
 
 

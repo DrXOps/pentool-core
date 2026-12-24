@@ -214,7 +214,7 @@ class TestCollectTargets:
         has_cached.assert_called_once_with("https://example.com")
         get_cached.assert_called_once_with("https://example.com")
         spider.crawl.assert_not_awaited()
-        assert targets == ["https://example.com/c1", "https://example.com/c2"]
+        assert targets == ["https://example.com", "https://example.com/c1", "https://example.com/c2"]
         assert forms == []
         assert any("using cached pages from Target crawl (3 pages)" in line for line in logs)
 

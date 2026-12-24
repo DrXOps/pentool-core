@@ -206,12 +206,34 @@ class HTTPClient:
                 resp_body = resp_body_bytes.decode("utf-8", errors="replace")
 
             resp_headers = dict(resp.headers)
+            set_cookies: list[str] = []
+            try:
+                raw_headers = resp.headers
+                getall = getattr(raw_headers, "getall", None)
+                if callable(getall):
+                    try:
+                        set_cookies = [str(value) for value in getall("Set-Cookie", [])]
+                    except TypeError:
+                        set_cookies = [str(value) for value in getall("Set-Cookie")]
+                if not set_cookies:
+                    items = raw_headers.items() if hasattr(raw_headers, "items") else []
+                    for key, value in items:
+                        if str(key).lower() != "set-cookie":
+                            continue
+                        if isinstance(value, (list, tuple)):
+                            set_cookies.extend(str(item) for item in value)
+                        else:
+                            set_cookies.append(str(value))
+            except Exception:
+                logger.debug("HTTPClient: could not preserve Set-Cookie headers", exc_info=True)
+                set_cookies = []
             parsed_resp = ParsedResponse(
                 status=resp.status,
                 reason=resp.reason or "",
                 headers=resp_headers,
                 body=resp_body,
                 _raw_body=resp_body_bytes,
+                set_cookies=set_cookies,
             )
 
         if self._on_request_sent:

@@ -25,8 +25,10 @@ from pentool.core.events import (
 from pentool.core.logging import get_logger
 from pentool.modules.spider import DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES, FormField, SpiderForm
 from pentool.services.base_service import BaseService
-from pentool.utils.auth_headers import extract_auth_headers
+from pentool.utils.auth_headers import AUTH_HEADER_KEYS, extract_auth_headers
+from pentool.utils.html_forms import parse_html_forms
 from pentool.utils.lightpanda import is_lightpanda_available
+from pentool.utils.parser import ParsedRequest
 from pentool.utils.scope import url_in_scope
 
 logger = get_logger(__name__)
@@ -54,6 +56,11 @@ class ScanConfig:
     scan_session_id: str = ""
     auto_login: bool = False
     login: tuple[str, str] | None = None  # (username, password)
+    login_type: str = "form"  # "form" | "json"
+    login_path: str = "/login.php"
+    app_path: str = "/index.php"
+    login_fields: dict[str, str] | None = None
+    json_token_field: str = "auth_token"
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
     use_ai: bool = False
@@ -105,21 +112,27 @@ class ScanService(BaseService):
             )
         )
 
+        self._auth_headers = {}
+        if config.seed_requests and config.seed_requests[0].headers:
+            self._auth_headers = extract_auth_headers(dict(config.seed_requests[0].headers))
+        self._auth_headers = self._sanitize_auth_headers(self._auth_headers)
+
+        # Establish the session BEFORE crawl/collection so SpiderAPI and all
+        # active probes reuse the authenticated Cookie/Authorization headers.
+        if config.auto_login and config.login and not self._auth_headers:
+            await self._try_auto_login(config)
+
         await self._record_sitemap_urls(config, list(config.targets), source="scanner")
         self._scope_rules = await self._prepare_scope(config)
         self._scope_skipped = 0
-        from pentool.utils.auth_headers import extract_auth_headers as _extract_auth
 
-        self._auth_headers = {}
-        if config.seed_requests and config.seed_requests[0].headers:
-            self._auth_headers = _extract_auth(dict(config.seed_requests[0].headers))
         all_scan_targets, all_forms = await self._collect_targets(config)
         if self._stop_requested:
             self._log("[yellow]STOP[/yellow] Scan stopped after crawl.")
             self._emit(ScanFinished(total_findings=0, stopped_early=True, source="scanner"))
             return []
 
-        all_scan_targets = self._filter_targets(all_scan_targets)
+        all_scan_targets = self._filter_targets(all_scan_targets, explicit_targets=list(config.targets))
         self._log(
             f"[cyan]CRAWL[/cyan] Total: [bold]{len(all_scan_targets)}[/bold] URLs + "
             f"[bold]{len(all_forms)}[/bold] POST forms to test"
@@ -128,9 +141,6 @@ class ScanService(BaseService):
             self._log(f"[dim]AUTH[/dim] Reusing {len(self._auth_headers)} auth header(s) in active scan")
 
         self._emit(ScanProgressEvent(done=0, total=len(all_scan_targets), scanning=True, source="scanner"))
-
-        if config.auto_login and config.login and not self._auth_headers:
-            await self._try_auto_login(config)
 
         all_findings = await self._run_active_scan(
             config,
@@ -148,18 +158,200 @@ class ScanService(BaseService):
         )
         return all_findings
 
+    @staticmethod
+    def _dedupe_urls(urls: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for url in urls:
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            out.append(url)
+        return out
+
+    def _sanitize_auth_headers(self, headers: dict | None) -> dict:
+        clean: dict = {}
+        for key, value in (headers or {}).items():
+            text = str(value).strip() if value is not None else ""
+            if not text:
+                if str(key).lower() == "cookie":
+                    logger.warning("ScanService: ignoring empty Cookie auth header")
+                    self._log("[yellow]AUTH[/yellow] ignoring empty Cookie header")
+                continue
+            clean[str(key)] = text
+        return clean
+
+    @staticmethod
+    def _has_auth_headers(headers: dict | None) -> bool:
+        return any(
+            str(key).lower() in AUTH_HEADER_KEYS and str(value).strip() for key, value in (headers or {}).items()
+        )
+
+    @staticmethod
+    def _inject_auth_headers(request: ParsedRequest, auth_headers: dict | None) -> ParsedRequest:
+        if not auth_headers:
+            return request
+        headers = dict(getattr(request, "headers", {}) or {})
+        for key, value in auth_headers.items():
+            if not str(value).strip():
+                continue
+            for existing in [name for name in headers if name.lower() == str(key).lower()]:
+                del headers[existing]
+            headers[str(key)] = str(value)
+        request.headers = headers
+        return request
+
+    def _strip_empty_seed_auth_headers(self, request: ParsedRequest) -> None:
+        headers = dict(getattr(request, "headers", {}) or {})
+        changed = False
+        for key in list(headers):
+            if key.lower() in AUTH_HEADER_KEYS and not str(headers[key]).strip():
+                del headers[key]
+                changed = True
+                if key.lower() == "cookie":
+                    logger.warning("ScanService: ignoring empty Cookie auth header")
+                    self._log("[yellow]AUTH[/yellow] ignoring empty Cookie header")
+        if changed:
+            request.headers = headers
+
+    @staticmethod
+    def _merge_forms(existing: list, new: list) -> list:
+        out = list(existing or [])
+        seen: set[tuple] = set()
+        for form in out:
+            try:
+                fields = getattr(form, "fields", []) or []
+                seen.add(
+                    (
+                        getattr(form, "action", ""),
+                        str(getattr(form, "method", "POST")).upper(),
+                        tuple((getattr(f, "name", ""), getattr(f, "type", "")) for f in fields),
+                    )
+                )
+            except Exception:
+                continue
+        for form in new or []:
+            try:
+                action = getattr(form, "action", "") or ""
+                fields = getattr(form, "fields", []) or []
+                method = str(getattr(form, "method", "POST")).upper()
+                if not action or not fields or method != "POST":
+                    continue
+                key = (
+                    action,
+                    method,
+                    tuple((getattr(f, "name", ""), getattr(f, "type", "")) for f in fields),
+                )
+            except Exception:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(form)
+        return out
+
+    @staticmethod
+    def _is_useful_endpoint(url: str, *, allow_relative: bool = False) -> bool:
+        if not url or "{" in url or "}" in url:
+            return False
+        try:
+            parsed = urlparse(url)
+        except Exception:
+            return False
+        if parsed.scheme in ("http", "https"):
+            if not parsed.netloc:
+                return False
+            return not (parsed.path or "").startswith("//")
+        if allow_relative and url.startswith("/"):
+            return not url.startswith("//")
+        return False
+
+    async def _extract_forms_from_targets(
+        self, config: ScanConfig, urls: list[str], auth_headers: dict | None, http_client=None
+    ) -> list:
+        """Fetch target responses and turn their POST HTML forms into SpiderForm seeds."""
+        if http_client is None or not urls:
+            return []
+        from pentool.modules.spider import FormField, SpiderForm
+        from pentool.utils.parser import ParsedRequest
+
+        forms: list = []
+        seen_urls: set[str] = set()
+        for url in urls:
+            if not url or url in seen_urls or not url.startswith(("http://", "https://")):
+                continue
+            seen_urls.add(url)
+            if not self._is_useful_endpoint(url):
+                continue
+            try:
+                req = ParsedRequest(method="GET", url=url, headers=dict(auth_headers or {}), body="")
+                resp = await http_client.send(req)
+                body = getattr(resp, "body", "") or ""
+                if not body or "<form" not in body.lower():
+                    continue
+                for html_form in parse_html_forms(body, url):
+                    if html_form.method != "POST":
+                        continue
+                    action = html_form.action or url
+                    if not self._is_useful_endpoint(action):
+                        continue
+                    if not url_in_scope(action, self._scope_rules):
+                        self._scope_skipped += 1
+                        continue
+                    if self._is_risky_form_action(action):
+                        continue
+                    fields = [
+                        FormField(name=f.name, type=f.type or "text", value=f.value or "")
+                        for f in html_form.fields
+                        if f.name
+                    ]
+                    if fields:
+                        forms.append(SpiderForm(action=action, method="POST", fields=fields))
+            except Exception as exc:
+                logger.debug("ScanService: form extraction skipped for %s: %s", url, exc)
+        return self._merge_forms([], forms)
+
     async def _collect_targets(self, config: ScanConfig) -> tuple[list[str], list]:
         all_scan_targets: list[str] = []
         all_forms: list = []
         if not self._scope_rules:
             self._scope_rules = list({(urlparse(u).netloc or "").lower() for u in config.targets} - {""})
+        if self._stop_requested:
+            return [], []
 
+        explicit_targets = self._dedupe_urls(list(config.targets or []))
         if config.resume and config.resume_targets:
-            all_scan_targets = list(config.resume_targets)
+            all_scan_targets = self._dedupe_urls(list(config.resume_targets))
             self._log(
                 f"[yellow]RESUME[/yellow] Skipping crawl — using {len(all_scan_targets)} previously discovered URLs"
             )
         else:
+            explicit_set = set(explicit_targets)
+
+            def add_target(url: str) -> None:
+                if not url or url in all_scan_targets:
+                    return
+                # Avoid query-less duplicates of explicit query targets (SiteMap
+                # stores both the path and each ?query variant for a node).
+                if url not in explicit_set and not urlparse(url).query:
+                    parsed = urlparse(url)
+                    for explicit in explicit_targets:
+                        pe = urlparse(explicit)
+                        if (
+                            pe.query
+                            and pe.scheme == parsed.scheme
+                            and pe.netloc.lower() == parsed.netloc.lower()
+                            and pe.path == parsed.path
+                        ):
+                            return
+                all_scan_targets.append(url)
+
+            for target in explicit_targets:
+                if not url_in_scope(target, self._scope_rules):
+                    self._scope_skipped += 1
+                    continue
+                add_target(target)
+
             for base_url in config.targets:
                 if self._stop_requested:
                     break
@@ -174,14 +366,12 @@ class ScanService(BaseService):
                             if not url_in_scope(url, self._scope_rules):
                                 self._scope_skipped += 1
                                 continue
-                            if url not in all_scan_targets:
-                                all_scan_targets.append(url)
+                            add_target(url)
                         for form in reused_forms:
                             if not url_in_scope(form.action, self._scope_rules):
                                 self._scope_skipped += 1
                                 continue
-                            if not any(f.action == form.action for f in all_forms):
-                                all_forms.append(form)
+                        all_forms = self._merge_forms(all_forms, reused_forms)
                         continue
                 cached = SpiderAPI.get_cached_result(base_url)
                 if cached is not None and cached.pages:
@@ -198,8 +388,7 @@ class ScanService(BaseService):
                         if not url_in_scope(page_url, self._scope_rules):
                             self._scope_skipped += 1
                             continue
-                        if page_url not in all_scan_targets:
-                            all_scan_targets.append(page_url)
+                        add_target(page_url)
                     continue
                 await self._crawl_target(base_url, config, all_scan_targets, all_forms)
 
@@ -360,7 +549,7 @@ class ScanService(BaseService):
 
     _MAX_VARIANTS_PER_TEMPLATE = 5
 
-    def _filter_targets(self, all_scan_targets: list[str]) -> list[str]:
+    def _filter_targets(self, all_scan_targets: list[str], explicit_targets: list[str] | None = None) -> list[str]:
         try:
             from pentool.modules.scanner.helpers import is_scannable_url, path_template
         except ModuleNotFoundError:
@@ -372,6 +561,11 @@ class ScanService(BaseService):
             def path_template(u: str) -> str:
                 return urlparse(u).path
 
+        explicit = self._dedupe_urls(list(explicit_targets or []))
+        explicit_set = set(explicit)
+        explicit_query_paths = {
+            (urlparse(u).scheme, urlparse(u).netloc.lower(), urlparse(u).path) for u in explicit if urlparse(u).query
+        }
         seen_templates: dict[str, int] = {}
         seen_exact: set[str] = set()
         unique: list[str] = []
@@ -390,9 +584,19 @@ class ScanService(BaseService):
             if t in seen_exact:
                 skipped_dedup += 1
                 continue
+            parsed_t = urlparse(t)
+            if (
+                t not in explicit_set
+                and not parsed_t.query
+                and (parsed_t.scheme, parsed_t.netloc.lower(), parsed_t.path) in explicit_query_paths
+            ):
+                # SiteMap synthesizes a bare path alongside ?query variants;
+                # scanning both doubles the work for the same endpoints.
+                skipped_dedup += 1
+                continue
             tmpl = path_template(t)
             count = seen_templates.get(tmpl, 0)
-            if count >= self._MAX_VARIANTS_PER_TEMPLATE:
+            if t not in explicit_set and count >= self._MAX_VARIANTS_PER_TEMPLATE:
                 skipped_dedup += 1
                 continue
             seen_exact.add(t)
@@ -418,15 +622,31 @@ class ScanService(BaseService):
 
             username, password = config.login
             base = config.targets[0]
-            headers = await build_session_headers(
-                url=base,
-                username=username,
-                password=password,
-                use_cache=True,
-            )
-            if headers:
-                self._auth_headers = headers
-                self._log(f"[dim]AUTH[/dim] auto-login established session for {base} ({len(headers)} header(s))")
+            kwargs: dict = {
+                "url": base,
+                "username": username,
+                "password": password,
+                "use_cache": True,
+            }
+            if config.login_type and config.login_type != "form":
+                kwargs["login_type"] = config.login_type
+            if config.login_path and config.login_path != "/login.php":
+                kwargs["login_path"] = config.login_path
+            if config.app_path and config.app_path != "/index.php":
+                kwargs["app_path"] = config.app_path
+            if config.login_fields:
+                kwargs["login_fields"] = dict(config.login_fields)
+            if config.json_token_field and config.json_token_field != "auth_token":
+                kwargs["json_token_field"] = config.json_token_field
+            headers = await build_session_headers(**kwargs)
+            clean = self._sanitize_auth_headers(headers)
+            if not self._has_auth_headers(clean):
+                self._auth_headers = {}
+                logger.warning("ScanService: auto-login failed: empty session headers")
+                self._log("[yellow]AUTH[/yellow] auto-login failed: empty session cookie")
+                return
+            self._auth_headers = clean
+            self._log(f"[dim]AUTH[/dim] auto-login established session for {base} ({len(clean)} header(s))")
         except Exception as exc:
             logger.warning("ScanService: auto-login failed: %s", exc, exc_info=True)
             self._log(f"[yellow]AUTH[/yellow] auto-login failed: {exc}")
@@ -457,7 +677,7 @@ class ScanService(BaseService):
     ) -> list[Finding]:
         from pentool.utils.parser import ParsedRequest
 
-        auth_headers = auth_headers or {}
+        auth_headers = self._sanitize_auth_headers(auth_headers or {})
 
         findings: list[Finding] = []
 
@@ -490,19 +710,31 @@ class ScanService(BaseService):
         if not self._scope_rules:
             self._scope_rules = list({(urlparse(u).netloc or "").lower() for u in config.targets} - {""})
         try:
+            form_urls = self._dedupe_urls(list(config.targets or []) + list(all_scan_targets or []))[:80]
+            fetched_forms = await self._extract_forms_from_targets(config, form_urls, auth_headers, http_client)
+            forms_to_use = self._merge_forms(list(post_forms or []), fetched_forms)
             if config.seed_requests:
+                for seed_req in config.seed_requests:
+                    self._strip_empty_seed_auth_headers(seed_req)
+                    self._inject_auth_headers(seed_req, auth_headers)
                 crawled_reqs = [
-                    ParsedRequest(method="GET", url=url, headers=auth_headers, body="")
+                    ParsedRequest(
+                        method="GET",
+                        url=url,
+                        headers=dict(auth_headers),
+                        body="",
+                    )
                     for url in all_scan_targets
                     if not any(sr.url == url for sr in config.seed_requests)
                 ]
                 all_reqs = list(config.seed_requests) + crawled_reqs
             else:
                 all_reqs = [
-                    ParsedRequest(method="GET", url=url, headers=auth_headers, body="") for url in all_scan_targets
+                    ParsedRequest(method="GET", url=url, headers=dict(auth_headers), body="")
+                    for url in all_scan_targets
                 ]
             _form_reqs: list = []
-            for form in post_forms or []:
+            for form in forms_to_use:
                 try:
                     action = getattr(form, "action", "")
                     fields = getattr(form, "fields", []) or []
@@ -516,7 +748,7 @@ class ScanService(BaseService):
                         ParsedRequest(
                             method="POST",
                             url=action,
-                            headers=auth_headers,
+                            headers=dict(auth_headers),
                             body=body,
                         )
                     )
@@ -666,6 +898,8 @@ class ScanService(BaseService):
         if base_url not in all_scan_targets:
             all_scan_targets.append(base_url)
         for page in result.pages:
+            if not self._is_useful_endpoint(page, allow_relative=True):
+                continue
             if urlparse(page).netloc and not url_in_scope(page, scope_rules):
                 self._scope_skipped += 1
                 continue
@@ -674,7 +908,7 @@ class ScanService(BaseService):
                 self._emit(UrlCrawled(url=page, base_target=base_url, source="spider"))
         for form in result.forms:
             form_url = form.action
-            if not form_url.startswith("http"):
+            if not self._is_useful_endpoint(form_url):
                 continue
             if not url_in_scope(form_url, scope_rules):
                 self._scope_skipped += 1
@@ -682,16 +916,18 @@ class ScanService(BaseService):
             if form.method.upper() == "GET" and form.fields:
                 params = {f.name: f.value or "test" for f in form.fields}
                 form_target = urlunparse(urlparse(form_url)._replace(query=urlencode(params)))
+                if not self._is_useful_endpoint(form_target):
+                    continue
                 if form_target not in all_scan_targets:
                     all_scan_targets.append(form_target)
                     self._emit(UrlCrawled(url=form_target, base_target=base_url, source="spider"))
             elif form.method.upper() == "POST":
-                all_forms.append(form)
+                all_forms[:] = self._merge_forms(all_forms, [form])
                 if form_url not in all_scan_targets:
                     all_scan_targets.append(form_url)
                     self._emit(UrlCrawled(url=form_url, base_target=base_url, source="spider"))
         for ep in result.endpoints:
-            if not ep.url.startswith("http"):
+            if not self._is_useful_endpoint(ep.url):
                 continue
             if not url_in_scope(ep.url, scope_rules):
                 self._scope_skipped += 1
@@ -718,6 +954,7 @@ class ScanService(BaseService):
             if config.seed_requests:
                 raw_hdrs = dict(config.seed_requests[0].headers or {})
                 auth_headers = extract_auth_headers(raw_hdrs)
+            auth_headers = self._sanitize_auth_headers({**auth_headers, **self._auth_headers})
             result = await self._spider.crawl(
                 base_url,
                 extra_headers=auth_headers,
@@ -731,7 +968,7 @@ class ScanService(BaseService):
                 )
                 return
             if getattr(result, "auth_headers", None):
-                self._auth_headers = dict(result.auth_headers)
+                self._auth_headers = self._sanitize_auth_headers({**self._auth_headers, **dict(result.auth_headers)})
             if (
                 getattr(config, "hybrid_js", False)
                 and is_lightpanda_available()
@@ -756,7 +993,9 @@ class ScanService(BaseService):
                             e for e in js_result.endpoints if not any(x.url == e.url for x in result.endpoints)
                         ]
                         if getattr(js_result, "auth_headers", None):
-                            self._auth_headers = dict(js_result.auth_headers)
+                            self._auth_headers = self._sanitize_auth_headers(
+                                {**self._auth_headers, **dict(js_result.auth_headers)}
+                            )
                 except Exception as exc:
                     logger.warning("ScanService: hybrid JS crawl failed: %s", exc, exc_info=True)
                     self._log(f"[dim]JS crawl warn:[/dim] {exc}")

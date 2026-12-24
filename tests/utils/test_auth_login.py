@@ -51,6 +51,16 @@ class TestExtractPhpsessid:
             == "xyz789"
         )
 
+    def test_from_mixed_multi_cookie_selects_phpsessid_and_last_value(self) -> None:
+        cookies = [
+            "security=impossible; path=/; HttpOnly",
+            "PHPSESSID=first; path=/",
+            "PHPSESSID=latest; path=/",
+        ]
+        assert extract_phpsessid(cookies) == "latest"
+        assert extract_phpsessid("a=1; path=/, PHPSESSID=commaSid; path=/") == "commaSid"
+        assert extract_phpsessid("path=/; phpsessid=lower; HttpOnly") == "lower"
+
     def test_missing_returns_none(self) -> None:
         assert extract_phpsessid("lang=en; path=/") is None
 
@@ -60,10 +70,15 @@ class TestExtractPhpsessid:
 _LICENSE_BODY = "<html><body>Login</body></html>"
 
 
-def _ok_response(status: int, body: str = "", headers=None):
+def _ok_response(status: int, body: str = "", headers=None, set_cookies=None):
     from pentool.utils.parser import ParsedResponse
 
-    return ParsedResponse(status=status, headers=headers or {}, body=body)
+    return ParsedResponse(
+        status=status,
+        headers=headers or {},
+        body=body,
+        set_cookies=list(set_cookies or []),
+    )
 
 
 class _FakeClient:
@@ -181,3 +196,188 @@ class TestBuildSessionHeaders:
             al.extract_user_token = orig_token
 
         assert closed_by_app, "owned HTTPClient was not closed (connection leak)"
+
+
+_DVWA_FORM = (
+    '<form method="post" action="/login.php">'
+    '<input type="hidden" name="user_token" value="0123456789abcdef0123456789abcdef">'
+    '<input type="text" name="username">'
+    '<input type="password" name="password">'
+    '<input type="submit" name="Login" value="Login">'
+    "</form>"
+)
+_BWAPP_FORM = (
+    '<form method="post" action="login.php">'
+    '<input type="text" name="login">'
+    '<input type="password" name="password">'
+    '<select name="security_level"><option value="0">low</option></select>'
+    '<input type="submit" name="form" value="submit">'
+    "</form>"
+)
+
+
+@pytest.mark.asyncio
+async def test_multi_set_cookie_headers_preserved_and_trailing_slash_urls_normalized() -> None:
+    client = _FakeClient(
+        [
+            _ok_response(
+                200,
+                _DVWA_FORM,
+                headers={"Set-Cookie": "security=impossible; path=/"},
+                set_cookies=[
+                    "security=impossible; path=/; HttpOnly",
+                    "PHPSESSID=first; path=/",
+                    "PHPSESSID=latest; path=/",
+                ],
+            ),
+            _ok_response(200, "", set_cookies=["PHPSESSID=rotated; path=/"]),
+            _ok_response(200, "<html><body>Welcome admin</body></html>"),
+        ]
+    )
+    headers = await build_session_headers(
+        url="http://127.0.0.1:8080/",
+        username="admin",
+        password="password",
+        use_cache=False,
+        http_client=client,
+    )
+    assert headers == {"Cookie": "PHPSESSID=rotated"}
+    login_get, login_post, index_get = client.sent
+    assert login_get.url == "http://127.0.0.1:8080/login.php"
+    assert login_post.url == "http://127.0.0.1:8080/login.php"
+    assert index_get.url == "http://127.0.0.1:8080/index.php"
+    assert login_post.headers["Cookie"] == "PHPSESSID=latest"
+    assert "username=admin" in login_post.body
+    assert "password=password" in login_post.body
+    assert "Login=Login" in login_post.body
+    assert "user_token=0123456789abcdef0123456789abcdef" in login_post.body
+    assert index_get.headers["Cookie"] == "PHPSESSID=rotated"
+
+
+@pytest.mark.asyncio
+async def test_bwapp_login_fields_inferred_from_html_form() -> None:
+    client = _FakeClient(
+        [
+            _ok_response(200, _BWAPP_FORM, headers={"Set-Cookie": "PHPSESSID=bee1; path=/"}),
+            _ok_response(200, "welcome", set_cookies=["PHPSESSID=bee2; path=/"]),
+            _ok_response(200, "<html><body>Welcome Bee</body></html>"),
+        ]
+    )
+    headers = await build_session_headers(
+        url="https://bwapp.test",
+        username="bee",
+        password="bug",
+        use_cache=False,
+        http_client=client,
+    )
+    assert headers == {"Cookie": "PHPSESSID=bee2"}
+    post = client.sent[1]
+    assert post.url == "https://bwapp.test/login.php"
+    assert "login=bee" in post.body
+    assert "password=bug" in post.body
+    assert "form=submit" in post.body
+    assert "security_level=0" in post.body
+    assert "username=" not in post.body
+    assert "Login=Login" not in post.body
+
+
+@pytest.mark.asyncio
+async def test_explicit_login_fields_override_inferred_names() -> None:
+    form = (
+        '<form method="post" action="/signin">'
+        '<input type="text" name="user_id">'
+        '<input type="password" name="passcode">'
+        '<input type="hidden" name="csrf" value="abc">'
+        "</form>"
+    )
+    client = _FakeClient(
+        [
+            _ok_response(200, form, headers={"Set-Cookie": "PHPSESSID=x1"}),
+            _ok_response(200, "", headers={"Set-Cookie": "PHPSESSID=x2"}),
+            _ok_response(200, "<html>ok</html>"),
+        ]
+    )
+    headers = await build_session_headers(
+        url="https://app.test",
+        username="alice",
+        password="secret",
+        login_fields={"user_id": "{username}", "passcode": "{password}"},
+        use_cache=False,
+        http_client=client,
+    )
+    assert headers == {"Cookie": "PHPSESSID=x2"}
+    post = client.sent[1]
+    assert post.url == "https://app.test/signin"
+    assert "user_id=alice" in post.body
+    assert "passcode=secret" in post.body
+    assert "csrf=abc" in post.body
+
+
+@pytest.mark.asyncio
+async def test_json_login_returns_bearer_token_and_can_fail_honestly() -> None:
+    client = _FakeClient([_ok_response(200, '{"auth_token": "jwt-123"}')])
+    headers = await build_session_headers(
+        url="http://vampi.test/",
+        username="name1",
+        password="pass1",
+        login_type="json",
+        login_path="/users/v1/login",
+        use_cache=False,
+        http_client=client,
+    )
+    assert headers == {"Authorization": "Bearer jwt-123"}
+    sent = client.sent[0]
+    assert sent.method == "POST"
+    assert sent.url == "http://vampi.test/users/v1/login"
+    assert sent.headers["Content-Type"] == "application/json"
+    assert sent.body == '{"username": "name1", "password": "pass1"}'
+
+    bad = _FakeClient([_ok_response(200, '{"auth_token": ""}')])
+    with pytest.raises(RuntimeError, match="no token"):
+        await build_session_headers(
+            url="http://vampi.test/",
+            username="name1",
+            password="pass1",
+            login_type="json",
+            login_path="/users/v1/login",
+            use_cache=False,
+            http_client=bad,
+        )
+
+
+@pytest.mark.asyncio
+async def test_login_failure_with_200_login_page_is_rejected() -> None:
+    client = _FakeClient(
+        [
+            _ok_response(200, _BWAPP_FORM, headers={"Set-Cookie": "PHPSESSID=anon1"}),
+            _ok_response(200, "login failed", headers={"Set-Cookie": "PHPSESSID=anon2"}),
+            _ok_response(200, "<html><body><form><input type='password' name='password'></form></body></html>"),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="login page returned"):
+        await build_session_headers(
+            url="https://bwapp.test",
+            username="bee",
+            password="wrong",
+            use_cache=False,
+            http_client=client,
+        )
+
+
+@pytest.mark.asyncio
+async def test_lowercase_set_cookie_header_is_parsed() -> None:
+    client = _FakeClient(
+        [
+            _ok_response(200, "", headers={"set-cookie": "PHPSESSID=lower1; path=/"}),
+            _ok_response(200, "", headers={"set-cookie": "PHPSESSID=lower2; path=/"}),
+            _ok_response(200, "<html>index</html>"),
+        ]
+    )
+    headers = await build_session_headers(
+        url="https://app.test",
+        username="u",
+        password="p",
+        use_cache=False,
+        http_client=client,
+    )
+    assert headers == {"Cookie": "PHPSESSID=lower2"}
