@@ -35,6 +35,18 @@ dependencies = [
     "psutil>=5.9.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.21.0",
+    "pytest-mock>=3.12.0",
+    "pytest-timeout>=2.1.0",
+    "aioresponses>=0.7.6",
+    "coverage>=7.3.0",
+    "ruff>=0.1.0",
+    "mypy>=1.5.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/DrXOps/pentool-core"
 Repository = "https://github.com/DrXOps/pentool-core"
@@ -44,3 +56,31 @@ Issues = "https://github.com/DrXOps/pentool-core/issues"
 where = ["."]
 include = ["pentool*"]
 exclude = ["tests*", "docs*"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-ra -q --strict-markers"
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+    "integration: marks tests as integration tests",
+    "perf: performance benchmarks (small N, CI-friendly; skip in normal unit runs)",
+    "network: tests that hit a live target (skip by default)",
+    "huge: tests that touch multi-hundred-MB payload files / DVWA (only on demand)",
+]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E731", "N802", "N806", "N814", "N817", "N818", "E741"]
+"tests/modules/test_intruder_http_client_reuse.py" = ["E402"]
