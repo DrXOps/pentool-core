@@ -13,13 +13,12 @@ Requires Python 3.10 or newer.
 
 ## Status
 
-This repository is currently at the M1 scaffold stage: package layout and metadata are in place
-(`pentool-core` 0.7.0a1), and the core packages are moved here in M2. The `pentool` namespace is
-unchanged (`pentool.core`, `pentool.utils`, `pentool.modules`, `pentool.storage`,
-`pentool.services`, `pentool.api`, `pentool.export`, `pentool.proxy`).
-
-The split plan is tracked in the
-[Pentool MCP-split spec](https://github.com/DrXOps/pentool/blob/develop/develop/specs/MCP-SPLIT.md).
+`pentool-core` 0.7.0 — the shared core packages: `core`, `utils`, `modules`, `storage`,
+`services`, `api`, `export`, `proxy`, `collections`, `payloads` and `plugins`. It has no TUI
+dependencies; the TUI and CLI live in the `pentool` package, and the unit tests for these
+packages ship in this repository. The `pentool` namespace is unchanged (`pentool.core`,
+`pentool.utils`, `pentool.modules`, `pentool.storage`, `pentool.services`, `pentool.api`,
+`pentool.export`, `pentool.proxy`).
 
 ## License
 
