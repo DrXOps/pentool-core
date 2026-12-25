@@ -25,7 +25,7 @@ install [`pentool`](https://pypi.org/project/pentool/) — it pulls the core in.
 | `pentool.utils` | async HTTP client, request parser, HTML forms, rate limiting, auth headers, cloud sync |
 | `pentool.modules` | domain modules: proxy daemon, intruder, repeater, decoder, comparer, sequencer, spider, OAST |
 | `pentool.storage` | SQLite storages for proxy history, intruder, scanner tabs, target site map |
-| `pentool.services` | orchestration: scan service, OAST collaborator, AI gateway, target service, crash reporting |
+| `pentool.services` | orchestration: scan service, OAST collaborator, target service, crash reporting |
 | `pentool.api` | facades over the modules (`ProxyAPI`, `ScannerAPI`, `SpiderAPI`, …) for the TUI, CLI and MCP |
 | `pentool.export` | reports: HTML, Markdown, HackerOne, Bugcrowd, DefectDojo |
 | `pentool.proxy` | the proxy process: daemon, CA handling, match/replace engine |
@@ -72,7 +72,6 @@ agent-facing MCP server ([`pentool-mcp`](https://github.com/DrXOps/pentool-mcp))
 
 - TUI and CLI: [DrXOps/pentool](https://github.com/DrXOps/pentool)
 - Agent MCP server: [DrXOps/pentool-mcp](https://github.com/DrXOps/pentool-mcp)
-- Local AI sidecar: [DrXOps/pentool-ml](https://github.com/DrXOps/pentool-ml)
 - Website and docs: [pentool.pro](https://pentool.pro)
 - Changelog: [CHANGELOG.md](CHANGELOG.md) (TUI/core release train)
 
