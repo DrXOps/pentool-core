@@ -13,10 +13,12 @@ Core fixes for scanner recall, budget/ML hooks and the refreshed package metadat
 - **ScanConfig budget fields** - `max_requests`, `max_requests_per_target`,
   `max_requests_per_check` (defaults 200000 / 100000 / 30000) passed through
   `ScanService` to `configure_engine` / `start_active_scan` (0/negative = unlimited).
-- **ML Phase 1/2 passthrough** - `ScanConfig` fields `early_stop_cap`, `payload_order`,
-  `ml_triage_mode`, `scan_stats_path` and `dedup_tasks` forwarded to the PRO scanner
-  engine; `get_scan_stats()` on `ScannerAPI` / `ScanOrchestrator` exposes the last run
-  summary.
+- **ML Phase 1/2 passthrough with release defaults** - `ScanConfig` fields
+  `early_stop_cap` (default 12), `payload_order` (default `"prior"`), `ml_triage_mode`
+  (default `"enforce"`), `scan_stats_path` and `dedup_tasks` (default `True`) forwarded
+  to the PRO scanner engine; `get_scan_stats()` on `ScannerAPI` / `ScanOrchestrator`
+  exposes the last run summary. All values remain configurable (0 / `"off"` / `False`
+  switch the optimizations off).
 - **Per-request auth opt-out** - `ParsedRequest.skip_extra_headers` (respected by
   `HTTPClient.send`; `HTTPClient.get/post` accept `skip_extra_headers=False`) so
   stripped-auth/bypass probes are not re-authenticated by the shared `extra_headers`.
