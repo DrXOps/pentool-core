@@ -44,6 +44,7 @@ class Feature:
 #: Unlocks the vulnerability Scanner module (server-side check list included).
 FEATURE_SCANNER_PRO = "scanner_pro"
 #: Unlocks the Reconnaissance module (subdomains, endpoints, real IP, param fuzz).
+#: The key string stays ``ai_discovery`` for licence compatibility.
 FEATURE_AI_DISCOVERY = "ai_discovery"
 #: Scanner reports: single-finding and bulk HTML (Bug Bounty template).
 FEATURE_REPORTS_PRO = "reports_pro"

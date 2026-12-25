@@ -8,7 +8,7 @@ a repaint every second, polls modules that are not mounted, and cannot tell "sto
 
 Here every producer reports the transition once (`activity.set("proxy", True)`) and
 consumers subscribe. Polling stays as a slow fallback for state that has no event source
-(AI-backend availability, config toggles).
+(config toggles).
 
 The registry is deliberately framework-free: producers include plain classes, background
 threads and the PRO package, none of which should import Textual to say "I am running".
@@ -24,7 +24,7 @@ logger = get_logger(__name__)
 
 #: Modules tracked by the status strip. Kept as a tuple so a typo in `set()` is caught
 #: instead of creating a phantom glyph nobody renders.
-TRACKED_MODULES: tuple[str, ...] = ("proxy", "spider", "scanner", "intruder", "recon", "ai")
+TRACKED_MODULES: tuple[str, ...] = ("proxy", "spider", "scanner", "intruder", "recon")
 
 
 class ActivityState:

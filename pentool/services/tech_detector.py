@@ -1,7 +1,7 @@
 """Technology stack detector — identifies backend language, framework, CMS, DB, WAF, security headers.
 
 Caches results per host with TTL to avoid redundant requests. Used by scanner
-and crawler to feed AI with context for better check selection and endpoint
+and crawler to provide context for better check selection and endpoint
 suggestion.
 
 Detection strategies:

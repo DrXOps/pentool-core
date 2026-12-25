@@ -1,7 +1,7 @@
 """Confirmed findings as a prioritisation signal.
 
-P2.1 of the discovery-modernization plan: AI ranking advises what to check
-first, and the signal it learns from is what the scanner already confirmed in
+P2.1 of the discovery-modernization plan: Recon prioritisation advises what to
+check first, and the signal it learns from is what the scanner already confirmed in
 this project — rows of ``vulnerabilities`` with ``false_positive = 0``. Marking
 a finding as a false positive removes it from the signal.
 
@@ -32,7 +32,7 @@ async def load_confirmed_findings(db_path: str, *, limit: int = 200) -> list[dic
          "severity": "high", "parameter": "q"}
 
     A missing/foreign database or a schema without the table degrades to an
-    empty list with a warning: ranking is optional and must not break Recon.
+    empty list with a warning: prioritisation is optional and must not break Recon.
     """
     path = str(db_path or "")
     if not path or not Path(path).is_file():

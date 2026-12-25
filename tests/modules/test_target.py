@@ -87,7 +87,7 @@ class TestSiteMap:
         assert node.request_count == 3
 
     def test_add_request_count_false_not_increment_on_dup(self, sitemap: SiteMap) -> None:
-        """Discovery sources (crawl/AI) pass count=False — re-adding an
+        """Discovery sources (crawl/Recon) pass count=False — re-adding an
         existing path must update meta but not inflate request_count."""
         url = "http://example.com/login"
         sitemap.add_request(make_req(url, "GET"))  # count=True → 1

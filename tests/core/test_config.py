@@ -198,7 +198,7 @@ class TestConfigSaveLoad:
         assert d["log_level"] == "WARNING"
 
     def test_removed_ai_keys_are_ignored(self, tmp_path: Path) -> None:
-        """Old ai_*/ai_mcp_* YAML keys stay tolerated (ignored) after the LLM cut."""
+        """Legacy removed assistant keys (`ai_*`, `ai_mcp_*`) stay tolerated (ignored)."""
         p = tmp_path / "legacy_ai.yaml"
         p.write_text(
             "proxy_port: 7777\n"

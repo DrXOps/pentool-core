@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("pentool.modules.ai_discovery")
+pytest.importorskip("pentool.modules.recon")
 
-from pentool.modules.ai_discovery import wordlists
+from pentool.modules.recon import wordlists
 
 from pentool.modules import harvest
 

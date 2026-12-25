@@ -82,7 +82,6 @@ class Config:
     last_subtabs: dict[str, str] = field(default_factory=dict)
     notifications_sound_enabled: bool = True  # play a short sound with customnotify() toasts
 
-    # ── AI ────────────────────────────────────────────────────────────────────────
     # Interface: hover tooltips and the icon set used in panels.
     # Icons: unicode (default) | ascii | emoji — font coverage
     # differs between terminals, so the set is chosen in Settings → Interface.
@@ -222,7 +221,7 @@ class Config:
         if target.exists():
             with open(target, "r", encoding="utf-8") as f:
                 data: dict[str, Any] = yaml.safe_load(f) or {}
-            # Unknown keys (including removed legacy ai_* / ai_mcp_* keys) are ignored.
+            # Unknown keys (including removed legacy assistant keys) are ignored.
             for key, value in data.items():
                 if hasattr(cfg, key) and not key.startswith("_"):
                     setattr(cfg, key, value)

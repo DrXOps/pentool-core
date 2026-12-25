@@ -14,9 +14,9 @@ import types
 
 import pytest
 
-pytest.importorskip("pentool.modules.ai_discovery")
+pytest.importorskip("pentool.modules.recon")
 
-from pentool.modules.ai_discovery.runner import DiscoveryRunner
+from pentool.modules.recon.runner import DiscoveryRunner
 
 
 class _FakeClient:

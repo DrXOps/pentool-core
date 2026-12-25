@@ -1,6 +1,6 @@
 """ActivityState is the single source of truth for "what is running" (T-030, part 1).
 
-Producers (proxy, spider, scanner, intruder, recon, ai) call `set_activity()` once per
+Producers (proxy, spider, scanner, intruder, recon) call `set_activity()` once per
 transition; consumers subscribe through the EventBus. The tests pin the three properties
 the status strip relies on:
 
@@ -97,8 +97,8 @@ def test_broken_subscriber_does_not_lose_the_state(state: ActivityState) -> None
     bus = get_event_bus()
     bus.subscribe(ActivityChanged, exploding)
     try:
-        state.set("ai", True)
+        state.set("recon", True)
     finally:
         bus.unsubscribe(ActivityChanged, exploding)
 
-    assert state.is_active("ai") is True, "the registry must keep the value even if a subscriber raised"
+    assert state.is_active("recon") is True, "the registry must keep the value even if a subscriber raised"

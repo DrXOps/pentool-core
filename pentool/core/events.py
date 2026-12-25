@@ -32,7 +32,7 @@ class ActivityChanged(AppEvent):
     once a second.
     """
 
-    module: str = ""  # "proxy" | "spider" | "scanner" | "intruder" | "recon" | "ai"
+    module: str = ""  # "proxy" | "spider" | "scanner" | "intruder" | "recon"
     active: bool = False
 
 
@@ -119,7 +119,7 @@ class SpiderFinished(AppEvent):
 
 @dataclass
 class ReconDiscovered(AppEvent):
-    """The AI discovery screen verified a new endpoint and put it in the site map.
+    """The Recon screen verified a new endpoint and put it in the site map.
 
     Published by the PRO Recon runner (duck-typed on the FREE side), consumed by the
     app: the Target tree badges the node and a "recon only" filter can show nothing

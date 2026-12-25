@@ -86,10 +86,10 @@ class FindingData:
         }
 
 
-def _confidence(ai_conf: float) -> str:
-    if ai_conf >= 0.9:
+def _confidence(confidence: float) -> str:
+    if confidence >= 0.9:
         return "firm"
-    if ai_conf >= 0.5:
+    if confidence >= 0.5:
         return "tentative"
     return "weak"
 

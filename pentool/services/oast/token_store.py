@@ -156,7 +156,7 @@ def _write_cache(licence_key: str, token: str, url: str, base: str) -> None:
 
 
 def store_token(licence_key: str, token: str, url: str, base: str | None = None) -> None:
-    """Persist a token obtained via the MCP tool (AC-D1-9)."""
+    """Persist a token obtained via the pentool-mcp server (AC-D1-9)."""
     if token and url:
         _write_cache(licence_key, token, url, _resolve_endpoint(base))
 

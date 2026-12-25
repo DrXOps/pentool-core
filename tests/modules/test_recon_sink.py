@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("pentool.modules.ai_discovery")
+pytest.importorskip("pentool.modules.recon")
 
-from pentool.modules.ai_discovery.runner import DiscoveryRunner
-from pentool.modules.ai_discovery.sink import DiscoverySink, SiteMapSink
+from pentool.modules.recon.runner import DiscoveryRunner
+from pentool.modules.recon.sink import DiscoverySink, SiteMapSink
 
 from pentool.utils.parser import ParsedRequest, ParsedResponse
 
@@ -135,7 +135,7 @@ async def test_the_runner_writes_hosts_endpoints_and_report_through_the_sink() -
 
 @pytest.mark.asyncio
 async def test_a_stopped_run_still_hands_the_partial_report_to_the_sink() -> None:
-    from pentool.modules.ai_discovery.runner import RunControl
+    from pentool.modules.recon.runner import RunControl
 
     control = RunControl()
     control.stop()

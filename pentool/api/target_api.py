@@ -48,7 +48,7 @@ class TargetAPI(ExportableAPI):
         await self._sitemap.close()
 
     def add_request(self, req: "ParsedRequest", count: bool = True, source: str = "") -> None:
-        """Register a URL in the tree; `source="recon"` marks an AI-discovered endpoint."""
+        """Register a URL in the tree; `source="recon"` marks a Recon-discovered endpoint."""
         self._sitemap.add_request(req, count=count, source=source)
 
     def record_metadata(

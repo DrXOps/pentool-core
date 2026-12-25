@@ -129,11 +129,11 @@ CREATE TABLE IF NOT EXISTS site_map (
     last_seen       TEXT    NOT NULL,
     in_scope        INTEGER NOT NULL DEFAULT 0,
     -- Who found this endpoint: '' for real proxy traffic / spider, 'recon' for the
-    -- AI discovery screen. The tree shows a badge for recon finds and can filter them.
+    -- Recon screen. The tree shows a badge for recon finds and can filter them.
     source          TEXT    NOT NULL DEFAULT '',
     -- Registry metadata (2026-12-17): what a scan / prioritiser needs to know about
     -- a URL besides "it exists". Filled by Recon, the crawler, the scanner and traffic
-    -- via SiteMap.record_metadata(); never response bodies or model scores.
+    -- via SiteMap.record_metadata(); never response bodies or confidence scores.
     first_seen      TEXT    NOT NULL DEFAULT '',
     last_status     INTEGER,
     last_size       INTEGER,
