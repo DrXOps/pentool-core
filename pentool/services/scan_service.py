@@ -806,9 +806,6 @@ class ScanService(BaseService):
                     if self._is_risky_form_action(action):
                         self._log(f"[dim]FORM[/dim] skip POST {action} (destructive action)")
                         continue
-                    if self._is_login_form(action, fields):
-                        logger.debug("ScanService: skipping login/auth POST form %s", action)
-                        continue
                     body = urlencode([(f.name, f.value or "test") for f in fields])
                     _form_reqs.append(
                         ParsedRequest(
@@ -974,7 +971,11 @@ class ScanService(BaseService):
                 self._emit(UrlCrawled(url=page, base_target=base_url, source="spider"))
         for form in result.forms:
             form_url = form.action
-            if not self._is_useful_endpoint(form_url):
+            if not form_url or not form_url.startswith(("http://", "https://")):
+                continue
+            if "{" in form_url or "}" in form_url or (urlparse(form_url).path or "").startswith("//"):
+                continue
+            if is_session_destructive_url(form_url):
                 continue
             if not url_in_scope(form_url, scope_rules):
                 self._scope_skipped += 1
@@ -988,8 +989,6 @@ class ScanService(BaseService):
                     all_scan_targets.append(form_target)
                     self._emit(UrlCrawled(url=form_target, base_target=base_url, source="spider"))
             elif form.method.upper() == "POST":
-                if self._is_login_form(form_url, getattr(form, "fields", []) or []):
-                    continue
                 all_forms[:] = self._merge_forms(all_forms, [form])
                 if form_url not in all_scan_targets:
                     all_scan_targets.append(form_url)
