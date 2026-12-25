@@ -65,6 +65,12 @@ class ScanConfig:
     max_requests: int = 200000
     max_requests_per_target: int = 100000
     max_requests_per_check: int = 30000
+    # Phase-1 ML integration hooks (all default to current/off behaviour).
+    early_stop_cap: int = 0  # 0 = off; >0 max attempts per (request-point × check) without a hit
+    payload_order: bool | str = False  # False/"off" or "prior" (PRO also accepts True/False)
+    ml_triage_mode: str = "off"  # "off" | "advisory" | "enforce"
+    stats_path: str = ""  # non-empty: PRO writes per-task JSON stats here
+    scan_stats_path: str = ""  # core alias for stats_path (same effective path)
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
     use_ai: bool = False
@@ -88,6 +94,10 @@ class ScanService(BaseService):
         self._auth_headers: dict = {}
         self._scope_rules: list[str] = []
         self._scope_skipped = 0
+        # Last active-scan stats (from ScannerAPI.get_scan_stats() and/or stats_path JSON).
+        self.scan_stats: dict = {}
+        self.last_scan_stats: dict = {}
+        self.scan_stats_path: str = ""
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -102,6 +112,9 @@ class ScanService(BaseService):
         if self._scanner is None:
             raise RuntimeError(SCANNER_PRO_REQUIRED_MSG)
         self._stop_requested = False
+        self.scan_stats = {}
+        self.last_scan_stats = {}
+        self.scan_stats_path = ""
         from pentool.services.custom_header import load_and_apply
 
         await load_and_apply(config.db_path)
@@ -158,6 +171,7 @@ class ScanService(BaseService):
                 total_findings=len(all_findings),
                 stopped_early=self._stop_requested,
                 source="scanner",
+                scan_stats=dict(self.scan_stats or {}),
             )
         )
         return all_findings
@@ -699,11 +713,11 @@ class ScanService(BaseService):
         return any(marker in path for marker in ScanService._RISKY_FORM_MARKERS)
 
     def _configure_engine(self, config: ScanConfig, http_client) -> None:
-        """Push engine runtime limits, including request budget ceilings.
+        """Push engine runtime limits and Phase-1 ML hooks.
 
-        Budget kwargs are only added when the scanner facade accepts them so
-        core stays compatible with older PRO overlays; current PRO
-        ``ScannerAPI.configure_engine`` accepts all three.
+        Optional kwargs are only added when the scanner facade accepts them
+        (individually, or via ``**kwargs``), so core stays compatible with
+        older PRO overlays while current PRO accepts budget + Phase-1 hooks.
         """
         kwargs: dict = {
             "http_client": http_client,
@@ -711,25 +725,82 @@ class ScanService(BaseService):
             "request_delay": config.delay_sec,
             "max_rps": config.max_rps,
         }
-        budget_kwargs = {
+        effective_stats_path = config.scan_stats_path or config.stats_path
+        optional_kwargs = {
             "max_requests": config.max_requests,
             "max_requests_per_target": config.max_requests_per_target,
             "max_requests_per_check": config.max_requests_per_check,
+            "early_stop_cap": config.early_stop_cap,
+            "payload_order": config.payload_order,
+            "ml_triage_mode": config.ml_triage_mode,
+            "scan_stats_path": effective_stats_path,
         }
         try:
             import inspect
 
             params = inspect.signature(self._scanner.configure_engine).parameters
-            accepts = any(p.kind == p.VAR_KEYWORD for p in params.values()) or all(
-                key in params for key in budget_kwargs
-            )
+            accepts_all = any(p.kind == p.VAR_KEYWORD for p in params.values())
+            for key, value in optional_kwargs.items():
+                if accepts_all or key in params:
+                    kwargs[key] = value
+            skipped = [key for key in optional_kwargs if key not in kwargs]
+            if skipped:
+                logger.debug("ScanService: scanner.configure_engine skipped unsupported kwargs: %s", skipped)
         except (TypeError, ValueError):
-            accepts = False
-        if accepts:
-            kwargs.update(budget_kwargs)
-        else:
-            logger.debug("ScanService: scanner.configure_engine does not accept request budget kwargs")
+            logger.debug("ScanService: scanner.configure_engine signature unavailable; sending base kwargs only")
         self._scanner.configure_engine(**kwargs)
+
+    async def _collect_scan_stats(self, config: ScanConfig) -> dict:
+        """Read last-run stats from ScannerAPI.get_scan_stats() and/or stats_path JSON."""
+        import inspect
+        import json
+        from pathlib import Path
+
+        path = config.scan_stats_path or config.stats_path
+        self.scan_stats_path = path
+        stats: dict = {}
+        getter = getattr(self._scanner, "get_scan_stats", None)
+        if callable(getter):
+            try:
+                result = getter()
+                if inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, dict) and result:
+                    stats = dict(result)
+            except Exception:
+                logger.debug("ScanService: get_scan_stats failed", exc_info=True)
+        if not stats and path:
+            try:
+                stats_file = Path(path)
+                if stats_file.is_file():
+                    loaded = json.loads(stats_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        stats = loaded
+            except Exception:
+                logger.debug("ScanService: scan stats file unreadable: %s", path, exc_info=True)
+        self.scan_stats = stats
+        self.last_scan_stats = stats
+        if stats or path:
+            detail = ""
+            if stats:
+                summary = stats.get("summary") if isinstance(stats.get("summary"), dict) else {}
+                tasks = summary.get(
+                    "tasks_total",
+                    summary.get("tasks", stats.get("tasks_total", stats.get("tasks"))),
+                )
+                findings = summary.get("findings_total", stats.get("findings_total"))
+                attempts = summary.get("attempts_total", stats.get("attempts_total"))
+                if tasks is not None:
+                    detail += f" tasks={tasks}"
+                if findings is not None:
+                    detail += f" findings={findings}"
+                if attempts is not None:
+                    detail += f" attempts={attempts}"
+            if path:
+                self._log(f"[dim]STATS[/dim] {path}{detail}")
+            elif stats:
+                self._log(f"[dim]STATS[/dim] in-memory stats received{detail}")
+        return stats
 
     async def _run_active_scan(
         self,
@@ -954,6 +1025,7 @@ class ScanService(BaseService):
             except Exception:
                 logger.warning("ScanService: OAST counters flush failed", exc_info=True)
 
+        await self._collect_scan_stats(config)
         return all_findings
 
     def _append_result_targets(self, result, base_url: str, all_scan_targets: list[str], all_forms: list) -> None:

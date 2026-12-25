@@ -53,6 +53,7 @@ class ScanFinished(AppEvent):
 
     total_findings: int = 0
     stopped_early: bool = False
+    scan_stats: dict = field(default_factory=dict)
 
 
 @dataclass

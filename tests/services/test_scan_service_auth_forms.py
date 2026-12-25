@@ -6,12 +6,15 @@ scanner double with configure_engine/run_active_on_requests/save_findings.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from pentool.api.spider_api import SpiderAPI
 from pentool.core.event_bus import EventBus
+from pentool.core.events import ScanFinished
 from pentool.modules.spider import FormField, SpiderEndpoint, SpiderForm, SpiderResult
 from pentool.services.scan_service import ScanConfig, ScanService
 from pentool.utils.parser import ParsedRequest, ParsedResponse
@@ -404,3 +407,149 @@ async def test_books_path_and_bwapp_ssrf_loopback_seed_reach_active_scan(
     seed_urls = [req.url for req in scanner.seed_requests]
     assert books in seed_urls
     assert ssrf in seed_urls
+
+
+def test_phase1_config_defaults_preserve_behaviour() -> None:
+    config = ScanConfig(targets=[])
+    assert config.early_stop_cap == 0
+    assert config.payload_order is False
+    assert config.ml_triage_mode == "off"
+    assert config.stats_path == ""
+    assert config.scan_stats_path == ""
+
+    service, scanner, _ = _service()
+    service._configure_engine(config, None)
+    assert scanner.configured["early_stop_cap"] == 0
+    assert scanner.configured["payload_order"] is False
+    assert scanner.configured["ml_triage_mode"] == "off"
+    assert scanner.configured["scan_stats_path"] == ""
+
+
+@pytest.mark.asyncio
+async def test_phase1_overrides_are_forwarded_to_engine(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    stats_path = str(tmp_path / "phase1_stats.json")
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+
+    await service.run(
+        ScanConfig(
+            targets=["https://lab.test/"],
+            reuse_sitemap=False,
+            early_stop_cap=12,
+            payload_order="prior",
+            ml_triage_mode="advisory",
+            scan_stats_path=stats_path,
+        )
+    )
+
+    assert scanner.configured["early_stop_cap"] == 12
+    assert scanner.configured["payload_order"] == "prior"
+    assert scanner.configured["ml_triage_mode"] == "advisory"
+    assert scanner.configured["scan_stats_path"] == stats_path
+
+    # PRO kwarg is scan_stats_path; stats_path is a backwards-compatible alias.
+    service._configure_engine(ScanConfig(targets=[], stats_path=str(tmp_path / "direct.json")), None)
+    assert scanner.configured["scan_stats_path"] == str(tmp_path / "direct.json")
+
+
+@pytest.mark.asyncio
+async def test_stats_file_written_by_engine_is_exposed_in_service_event_and_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    stats_path = tmp_path / "scan_stats.json"
+    stats_payload = {
+        "tasks": [{"check_name": "xss", "attempts_sent": 3, "hit_index": 2, "stop_reason": "done"}],
+        "summary": {"tasks": 1, "by_stop_reason": {"done": 1}},
+    }
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+    logs: list[str] = []
+    service._log = logs.append
+    events: list = []
+    service._bus.subscribe(ScanFinished, events.append)
+
+    async def fake_active(**kwargs):
+        # Simulate PRO engine writing per-task stats at end of active scan.
+        Path(scanner.configured["scan_stats_path"]).write_text(json.dumps(stats_payload), encoding="utf-8")
+        return []
+
+    scanner.run_active_on_requests = fake_active
+    config = ScanConfig(
+        targets=["https://lab.test/"],
+        reuse_sitemap=False,
+        scan_stats_path=str(stats_path),
+    )
+
+    await service.run(config)
+
+    assert service.scan_stats == stats_payload
+    assert service.last_scan_stats == stats_payload
+    assert service.scan_stats_path == str(stats_path)
+    finished = [e for e in events if isinstance(e, ScanFinished)]
+    assert finished and finished[-1].scan_stats == stats_payload
+    assert any("STATS" in line and str(stats_path) in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_get_scan_stats_api_is_exposed_without_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    stats_payload = {"tasks": [], "summary": {"tasks": 3, "by_stop_reason": {"done": 3}}}
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+    scanner.get_scan_stats = AsyncMock(return_value=stats_payload)
+    logs: list[str] = []
+    service._log = logs.append
+
+    await service.run(ScanConfig(targets=["https://lab.test/"], reuse_sitemap=False))
+
+    assert service.scan_stats == stats_payload
+    assert any("STATS" in line and "in-memory" in line for line in logs)
+
+
+def test_phase1_kwargs_are_skipped_when_facade_lacks_them() -> None:
+    class _OldFacade:
+        def __init__(self) -> None:
+            self.kwargs: dict = {}
+
+        def configure_engine(
+            self,
+            http_client=None,
+            concurrency=None,
+            request_delay=None,
+            max_rps=None,
+            max_requests=None,
+            max_requests_per_target=None,
+            max_requests_per_check=None,
+        ) -> None:
+            self.kwargs = {
+                "http_client": http_client,
+                "concurrency": concurrency,
+                "request_delay": request_delay,
+                "max_rps": max_rps,
+                "max_requests": max_requests,
+                "max_requests_per_target": max_requests_per_target,
+                "max_requests_per_check": max_requests_per_check,
+            }
+
+    facade = _OldFacade()
+    service = ScanService(facade, _FakeSpider(), EventBus())
+    service._configure_engine(
+        ScanConfig(
+            targets=[],
+            early_stop_cap=8,
+            payload_order="prior",
+            ml_triage_mode="enforce",
+            scan_stats_path="/tmp/stats.json",
+        ),
+        None,
+    )
+    assert "early_stop_cap" not in facade.kwargs
+    assert "payload_order" not in facade.kwargs
+    assert "ml_triage_mode" not in facade.kwargs
+    assert "scan_stats_path" not in facade.kwargs
+    assert facade.kwargs["max_requests"] == 200000
