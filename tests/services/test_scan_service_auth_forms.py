@@ -247,3 +247,79 @@ async def test_empty_auto_login_cookie_is_rejected_with_warning(monkeypatch: pyt
 
     assert service._auth_headers == {}
     assert any("empty session cookie" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_request_budget_defaults_and_overrides_forwarded_to_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+
+    await service.run(ScanConfig(targets=["https://lab.test/"], reuse_sitemap=False))
+    assert scanner.configured["max_requests"] == 100000
+    assert scanner.configured["max_requests_per_target"] == 50000
+    assert scanner.configured["max_requests_per_check"] == 20000
+
+    scanner.configured = {}
+    await service.run(
+        ScanConfig(
+            targets=["https://lab.test/"],
+            reuse_sitemap=False,
+            max_requests=0,
+            max_requests_per_target=123,
+            max_requests_per_check=45,
+        )
+    )
+    assert scanner.configured["max_requests"] == 0
+    assert scanner.configured["max_requests_per_target"] == 123
+    assert scanner.configured["max_requests_per_check"] == 45
+
+
+@pytest.mark.asyncio
+async def test_login_forms_are_not_post_seeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = "https://lab.test/vulnerabilities/exec/"
+    html = (
+        '<form method="post" action="/login.php">'
+        '<input type="text" name="username"><input type="password" name="password">'
+        '<input type="submit" name="Login" value="Login"></form>'
+        '<form method="post" action="/vulnerabilities/exec/">'
+        '<input type="text" name="ip" value="127.0.0.1">'
+        '<input type="submit" name="Submit" value="Submit"></form>'
+    )
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient(pages={target: html})
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+
+    await service.run(ScanConfig(targets=[target], reuse_sitemap=False))
+
+    posts = [req for req in scanner.seed_requests if req.method == "POST"]
+    assert [req.url for req in posts] == [target]
+    assert all("login.php" not in req.url for req in scanner.seed_requests)
+    assert "ip=127.0.0.1" in posts[0].body
+
+
+@pytest.mark.asyncio
+async def test_destructive_logout_urls_are_filtered_from_targets_and_form_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cached = SpiderResult(
+        base_url="https://lab.test/",
+        pages=["https://lab.test/page", "https://lab.test/logout.php", "https://lab.test/login.php"],
+        endpoints=[SpiderEndpoint(url="https://lab.test/logout.php")],
+    )
+    monkeypatch.setattr(SpiderAPI, "get_cached_result", MagicMock(return_value=cached))
+    monkeypatch.setattr(SpiderAPI, "has_cached_result", MagicMock(return_value=False))
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _spider = _service()
+
+    await service.run(ScanConfig(targets=["https://lab.test/"], reuse_sitemap=False))
+
+    urls = [req.url for req in scanner.seed_requests]
+    assert "https://lab.test/page" in urls
+    assert not any("logout.php" in url for url in urls)
+    assert not any("login.php" in url for url in urls)
+    assert not any("logout.php" in req.url for req in http.requests)
+    assert not any("login.php" in req.url for req in http.requests)

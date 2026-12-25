@@ -30,6 +30,7 @@ from pentool.utils.html_forms import parse_html_forms
 from pentool.utils.lightpanda import is_lightpanda_available
 from pentool.utils.parser import ParsedRequest
 from pentool.utils.scope import url_in_scope
+from pentool.utils.url_filters import is_auth_entry_url, is_session_destructive_url
 
 logger = get_logger(__name__)
 
@@ -61,6 +62,9 @@ class ScanConfig:
     app_path: str = "/index.php"
     login_fields: dict[str, str] | None = None
     json_token_field: str = "auth_token"
+    max_requests: int = 100000
+    max_requests_per_target: int = 50000
+    max_requests_per_check: int = 20000
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
     use_ai: bool = False
@@ -261,9 +265,24 @@ class ScanService(BaseService):
         if parsed.scheme in ("http", "https"):
             if not parsed.netloc:
                 return False
-            return not (parsed.path or "").startswith("//")
+            if (parsed.path or "").startswith("//"):
+                return False
+            return not (is_session_destructive_url(url) or is_auth_entry_url(url))
         if allow_relative and url.startswith("/"):
-            return not url.startswith("//")
+            return not (url.startswith("//") or is_session_destructive_url(url))
+        return False
+
+    @staticmethod
+    def _is_login_form(action: str, fields: list) -> bool:
+        """True for login/auth forms that must not become active POST seeds."""
+        if not action or is_session_destructive_url(action) or is_auth_entry_url(action):
+            return True
+        for form_field in fields or []:
+            try:
+                if str(getattr(form_field, "type", "")).lower() == "password":
+                    return True
+            except Exception:
+                continue
         return False
 
     async def _extract_forms_from_targets(
@@ -281,6 +300,8 @@ class ScanService(BaseService):
             if not url or url in seen_urls or not url.startswith(("http://", "https://")):
                 continue
             seen_urls.add(url)
+            if is_session_destructive_url(url) or is_auth_entry_url(url):
+                continue
             if not self._is_useful_endpoint(url):
                 continue
             try:
@@ -298,15 +319,16 @@ class ScanService(BaseService):
                     if not url_in_scope(action, self._scope_rules):
                         self._scope_skipped += 1
                         continue
-                    if self._is_risky_form_action(action):
-                        continue
                     fields = [
                         FormField(name=f.name, type=f.type or "text", value=f.value or "")
                         for f in html_form.fields
                         if f.name
                     ]
-                    if fields:
-                        forms.append(SpiderForm(action=action, method="POST", fields=fields))
+                    if not fields or self._is_login_form(action, fields):
+                        continue
+                    if self._is_risky_form_action(action):
+                        continue
+                    forms.append(SpiderForm(action=action, method="POST", fields=fields))
             except Exception as exc:
                 logger.debug("ScanService: form extraction skipped for %s: %s", url, exc)
         return self._merge_forms([], forms)
@@ -578,7 +600,7 @@ class ScanService(BaseService):
             if not url_in_scope(t, rules):
                 skipped_scope += 1
                 continue
-            if not is_scannable_url(t):
+            if not is_scannable_url(t) or is_session_destructive_url(t):
                 skipped_static += 1
                 continue
             if t in seen_exact:
@@ -668,6 +690,39 @@ class ScanService(BaseService):
         path = urlparse(action_url).path.lower()
         return any(marker in path for marker in ScanService._RISKY_FORM_MARKERS)
 
+    def _configure_engine(self, config: ScanConfig, http_client) -> None:
+        """Push engine runtime limits, including request budget ceilings.
+
+        Budget kwargs are only added when the scanner facade accepts them so
+        core stays compatible with older PRO overlays; current PRO
+        ``ScannerAPI.configure_engine`` accepts all three.
+        """
+        kwargs: dict = {
+            "http_client": http_client,
+            "concurrency": config.threads,
+            "request_delay": config.delay_sec,
+            "max_rps": config.max_rps,
+        }
+        budget_kwargs = {
+            "max_requests": config.max_requests,
+            "max_requests_per_target": config.max_requests_per_target,
+            "max_requests_per_check": config.max_requests_per_check,
+        }
+        try:
+            import inspect
+
+            params = inspect.signature(self._scanner.configure_engine).parameters
+            accepts = any(p.kind == p.VAR_KEYWORD for p in params.values()) or all(
+                key in params for key in budget_kwargs
+            )
+        except (TypeError, ValueError):
+            accepts = False
+        if accepts:
+            kwargs.update(budget_kwargs)
+        else:
+            logger.debug("ScanService: scanner.configure_engine does not accept request budget kwargs")
+        self._scanner.configure_engine(**kwargs)
+
     async def _run_active_scan(
         self,
         config: ScanConfig,
@@ -701,12 +756,7 @@ class ScanService(BaseService):
         from pentool.utils.http_client import get_shared_http_client
 
         http_client = get_shared_http_client(follow_redirects=True, extra_headers=auth_headers, cfg=get_config())
-        self._scanner.configure_engine(
-            http_client=http_client,
-            concurrency=config.threads,
-            request_delay=config.delay_sec,
-            max_rps=config.max_rps,
-        )
+        self._configure_engine(config, http_client)
         if not self._scope_rules:
             self._scope_rules = list({(urlparse(u).netloc or "").lower() for u in config.targets} - {""})
         try:
@@ -714,9 +764,14 @@ class ScanService(BaseService):
             fetched_forms = await self._extract_forms_from_targets(config, form_urls, auth_headers, http_client)
             forms_to_use = self._merge_forms(list(post_forms or []), fetched_forms)
             if config.seed_requests:
+                effective_seeds = []
                 for seed_req in config.seed_requests:
+                    if is_session_destructive_url(seed_req.url):
+                        self._log(f"[yellow]AUTH[/yellow] skip session-destructive seed {seed_req.url}")
+                        continue
                     self._strip_empty_seed_auth_headers(seed_req)
                     self._inject_auth_headers(seed_req, auth_headers)
+                    effective_seeds.append(seed_req)
                 crawled_reqs = [
                     ParsedRequest(
                         method="GET",
@@ -725,9 +780,9 @@ class ScanService(BaseService):
                         body="",
                     )
                     for url in all_scan_targets
-                    if not any(sr.url == url for sr in config.seed_requests)
+                    if not any(sr.url == url for sr in effective_seeds)
                 ]
-                all_reqs = list(config.seed_requests) + crawled_reqs
+                all_reqs = effective_seeds + crawled_reqs
             else:
                 all_reqs = [
                     ParsedRequest(method="GET", url=url, headers=dict(auth_headers), body="")
@@ -742,6 +797,9 @@ class ScanService(BaseService):
                         continue
                     if self._is_risky_form_action(action):
                         self._log(f"[dim]FORM[/dim] skip POST {action} (destructive action)")
+                        continue
+                    if self._is_login_form(action, fields):
+                        logger.debug("ScanService: skipping login/auth POST form %s", action)
                         continue
                     body = urlencode([(f.name, f.value or "test") for f in fields])
                     _form_reqs.append(
@@ -922,6 +980,8 @@ class ScanService(BaseService):
                     all_scan_targets.append(form_target)
                     self._emit(UrlCrawled(url=form_target, base_target=base_url, source="spider"))
             elif form.method.upper() == "POST":
+                if self._is_login_form(form_url, getattr(form, "fields", []) or []):
+                    continue
                 all_forms[:] = self._merge_forms(all_forms, [form])
                 if form_url not in all_scan_targets:
                     all_scan_targets.append(form_url)

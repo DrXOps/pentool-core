@@ -26,6 +26,7 @@ from pentool.utils.custom_headers import merge_headers
 from pentool.utils.lightpanda import is_lightpanda_available, lightpanda_fetch_html
 from pentool.utils.rate_limit import wait_for_slot
 from pentool.utils.scope import domain_in_scope
+from pentool.utils.url_filters import is_auth_entry_url, is_session_destructive_url
 
 # ── Retry settings for page fetching ──────────────────────────────────────────
 _RETRY_MAX_ATTEMPTS = 3
@@ -144,6 +145,10 @@ def _link_cpu_work(raw: str, page_url: str, base_domain: str, respect_scope: boo
     if parsed.scheme not in ("http", "https"):
         return False, "", ""
     if respect_scope and parsed.netloc != base_domain:
+        return False, "", ""
+    # Never crawl logout/signout links (they destroy the authenticated
+    # session) or auth entry points (fabricated ``.../login.php`` 404s).
+    if is_session_destructive_url(abs_url) or is_auth_entry_url(abs_url):
         return False, "", ""
     norm = _normalize_url_cpu(abs_url)
     return True, abs_url, norm
@@ -528,6 +533,8 @@ class AsyncSpider:
                     # Rules for both sources live in modules.harvest (shared with Recon).
                     for path in paths_from_robots(text):
                         url = urljoin(base, path)
+                        if is_session_destructive_url(url) or is_auth_entry_url(url):
+                            continue
                         norm = self._normalize_url(url)
                         if norm not in visited and self._in_scope(url, domain):
                             queue.append((url, 1))
@@ -574,6 +581,8 @@ class AsyncSpider:
                     if not url.startswith(("http://", "https://")):
                         continue
                     if self._in_scope(url, domain):
+                        if is_session_destructive_url(url) or is_auth_entry_url(url):
+                            continue
                         norm = self._normalize_url(url)
                         if norm not in visited:
                             queue.append((url, 1))
@@ -613,6 +622,10 @@ class AsyncSpider:
         base_domain: str,
         semaphore: asyncio.Semaphore,
     ) -> list[str]:
+        # Defense in depth: even if a logout/signout URL was queued from an
+        # older cache or a redirect, never send it with the live session.
+        if is_session_destructive_url(url):
+            return []
         async with semaphore:
             # Retry loop with exponential backoff for transient errors
             last_error: Exception | None = None
@@ -759,6 +772,8 @@ class AsyncSpider:
         """Crawl with Lightpanda JS rendering (fetch --dump html, no click-through)."""
         while queue and not self._stop and len(visited) < self.max_pages:
             url, depth = queue.pop(0)
+            if is_session_destructive_url(url):
+                continue
             norm = self._normalize_url(url)
             if norm in visited:
                 continue
@@ -846,6 +861,8 @@ class AsyncSpider:
         for form in _iter_forms(soup):
             action = form.get("action") or page_url
             action = urljoin(page_url, action)
+            if is_session_destructive_url(action):
+                continue
             method = (form.get("method", "GET") or "GET").upper()
             fields: list[FormField] = []
 
