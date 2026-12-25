@@ -107,7 +107,7 @@ PLAN_NAMES = {
 
 PLAN_DESCRIPTIONS = {
     "free": "Open-source core: proxy, repeater, intruder, decoder, comparer, sequencer, spider",
-    "pro": "Free plus Scanner, Recon, local AI, Smart Payloads and HTML reports",
+    "pro": "Free plus Scanner, Recon, Smart Payloads and HTML reports",
     "enterprise": "Everything in PRO, for organisations that need custom arrangements",
 }
 

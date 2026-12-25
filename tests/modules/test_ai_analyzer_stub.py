@@ -1,8 +1,6 @@
-"""Cloud AI path is a stub: no outbound model calls, always local HeuristicScorer."""
+"""Heuristic scorer stays deterministic/local; the LLM analyzer was removed."""
 
 from __future__ import annotations
-
-import asyncio
 
 import pytest
 
@@ -16,11 +14,3 @@ def test_get_ai_analyzer_returns_heuristic_even_with_api_key(monkeypatch) -> Non
 
     analyzer = get_ai_analyzer()
     assert isinstance(analyzer, HeuristicScorer)
-
-
-def test_llm_analyzer_call_api_raises_without_network() -> None:
-    from pentool.modules.scanner.ai_analyzer import LLMAnalyzer
-
-    analyzer = LLMAnalyzer(api_key="sk-test-not-a-real-key")
-    with pytest.raises(RuntimeError, match="cloud AI path disabled"):
-        asyncio.run(analyzer._call_api("prompt"))

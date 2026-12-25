@@ -74,8 +74,6 @@ class ScanConfig:
     dedup_tasks: bool = True  # Phase-2 template task dedup; False = dry-run/off
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
-    use_ai: bool = False
-    on_ai_action: Callable[[], None] | None = None
     reuse_sitemap: bool = True
 
 
@@ -903,88 +901,16 @@ class ScanService(BaseService):
             if _form_reqs:
                 all_reqs = all_reqs + _form_reqs
             self._log(f"[bold green]SCAN[/bold green] Running active checks on [bold]{len(all_reqs)}[/bold] requests…")
-            _collected_tech: list | None = []
-            _tech_ready = asyncio.Event()  # AIWorker waits for this Event before WAF steps
-
-            def _on_fingerprint(tp) -> None:
-                _collected_tech.clear()
-                _collected_tech.append(tp)
-                _tech_ready.set()  # signal to AIWorker
-
             logger.info(
-                "ACTIVE_SCAN: targets=%d reqs=%d checks=%s threads=%d delay=%.2fs max_rps=%.1f use_ai=%s resume=%s",
+                "ACTIVE_SCAN: targets=%d reqs=%d checks=%s threads=%d delay=%.2fs max_rps=%.1f resume=%s",
                 len(all_scan_targets),
                 len(all_reqs),
                 config.check_names or "all",
                 config.threads,
                 config.delay_sec,
                 config.max_rps,
-                getattr(config, "use_ai", False),
                 config.resume,
             )
-
-            ai_payload_queue: asyncio.Queue | None = None
-            waf_bypass_queue: asyncio.Queue | None = None
-            ai_discovered_urls = []
-            ai_task = None
-            if getattr(config, "use_ai", False):
-                from pentool.services.ai.factory import ensure_backend as _ensure_ab
-
-                _backend = await _ensure_ab(_force=True)
-                logger.info("AIWORKER: prepare use_ai=True backend=%s", _backend)
-                if _backend is not None:
-                    try:
-                        from pentool.modules.scanner.ai_worker import AIWorker
-
-                        ai_payload_queue = asyncio.Queue()
-                        waf_bypass_queue = asyncio.Queue()
-
-                        def _ai_log(msg: str) -> None:
-                            self._log(msg)
-
-                        def _ai_action() -> None:
-                            _on_ai_action = getattr(config, "on_ai_action", None)
-                            if _on_ai_action:
-                                _on_ai_action()
-
-                        _discovered_for_scan: list[str] = []
-
-                        async def _on_ai_endpoint(url: str) -> None:
-                            if url in _discovered_for_scan:
-                                return
-                            if not url_in_scope(url, self._scope_rules):
-                                self._scope_skipped += 1
-                                self._log(f"[dim]SCOPE[/dim] skipped out-of-scope AI endpoint {url}")
-                                return
-                            _discovered_for_scan.append(url)
-                            self._log(f"[dim]AI endpoint: {url} — crawling[/dim]")
-                            try:
-                                extra_targets: list[str] = []
-                                extra_forms: list = []
-                                await self._crawl_target(url, config, extra_targets, extra_forms)
-                                if extra_targets:
-                                    self._log(f"[green]AI: crawled {len(extra_targets)} page(s) from {url}[/green]")
-                            except Exception as exc:
-                                logger.debug("AI endpoint crawl error: %s", exc, exc_info=True)
-
-                        worker = AIWorker(
-                            target_urls=all_scan_targets,
-                            on_log=_ai_log,
-                            on_ai_action=_ai_action,
-                            on_endpoint=_on_ai_endpoint,
-                            tech_profile=_collected_tech[0] if _collected_tech else None,
-                            payload_queue=ai_payload_queue,
-                            tech_ready_event=_tech_ready,
-                            shared_techref=_collected_tech,
-                        )
-                        worker._waf_bypass_queue = waf_bypass_queue
-                        ai_task = asyncio.create_task(worker.run())
-                        logger.info("AIWORKER: task created")
-                    except Exception as exc:
-                        logger.warning("AIWorker init failed: %s", exc, exc_info=True)
-                        self._log(f"[red]AIWorker init error: {exc}[/red]")
-                else:
-                    logger.info("AIWORKER: skipped — backend not available")
 
             active_findings = await self._scanner.run_active_on_requests(
                 seed_requests=all_reqs,
@@ -995,21 +921,7 @@ class ScanService(BaseService):
                 on_request_sent=_on_request_sent,
                 resume=config.resume,
                 on_total_estimate=_on_total_estimate,
-                on_fingerprint=_on_fingerprint,
-                ai_payload_queue=ai_payload_queue,
-                waf_bypass_queue=waf_bypass_queue,
             )
-            if ai_task is not None:
-                try:
-                    ai_discovered_urls = await asyncio.wait_for(ai_task, timeout=30.0) or []
-                    logger.info("AIWORKER: done discovered=%d", len(ai_discovered_urls))
-                except asyncio.TimeoutError:
-                    ai_task.cancel()
-                    logger.warning("AIWORKER: timed out after 5s, cancelled")
-                except Exception as exc:
-                    logger.warning("AIWORKER: result error: %s", exc, exc_info=True)
-                if ai_discovered_urls:
-                    self._log(f"[green]AI: added {len(ai_discovered_urls)} discovered URL(s) to scan results[/green]")
             for f in active_findings:
                 f.scan_tab_uid = config.scan_tab_uid
                 f.scan_session_id = config.scan_session_id

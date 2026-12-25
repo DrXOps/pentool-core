@@ -1,14 +1,13 @@
-"""Unit tests: services/scan_service.py — crawl/active-scan/AI/sitemap branches.
+"""Unit tests: services/scan_service.py — crawl/active-scan/sitemap branches.
 
 ScanService is driven with fake ScannerAPI/SpiderAPI doubles, a real EventBus,
 an in-memory TargetAPI double for SiteMap writes and monkeypatched network
-boundaries (shared HTTP client, AI backend/AIWorker, Lightpanda flag) — no
+boundaries (shared HTTP client, Lightpanda flag) — no
 network, subprocess or real project DB is touched.
 """
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -348,7 +347,7 @@ class TestAutoLogin:
 
 class TestActiveScanCallbacksAndForms:
     @pytest.mark.asyncio
-    async def test_progress_request_fingerprint_callbacks_and_form_handling(
+    async def test_progress_request_callbacks_and_form_handling(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         http = _patch_http(monkeypatch)
@@ -361,7 +360,6 @@ class TestActiveScanCallbacksAndForms:
             seen.update(kwargs)
             kwargs["on_progress"](1, 2)
             assert kwargs["on_request"]("https://example.com", "sqli", "q") is None
-            kwargs["on_fingerprint"](SimpleNamespace(waf="Cloudflare"))
             return []
 
         scanner.run_active_on_requests = AsyncMock(side_effect=fake_active)
@@ -393,7 +391,6 @@ class TestActiveScanCallbacksAndForms:
         assert any("POST form skipped (bad form data)" in str(c) for c in log.debug.call_args_list)
         progress = [e for e in events if isinstance(e, ScanProgressEvent)]
         assert any(e.done == 1 and e.total == 2 for e in progress)
-        assert callable(seen["on_fingerprint"])
         scanner.save_findings.assert_awaited_once_with([])
 
     @pytest.mark.asyncio
@@ -413,151 +410,6 @@ class TestActiveScanCallbacksAndForms:
             "https://example.com/new",
         ]
         assert reqs[1].method == "GET"
-
-
-class _FakeAIWorker:
-    instances: list["_FakeAIWorker"] = []
-    mode = "success"
-
-    def __init__(self, **kwargs) -> None:
-        self.kwargs = kwargs
-        self._waf_bypass_queue = None
-        _FakeAIWorker.instances.append(self)
-
-    async def run(self):
-        if _FakeAIWorker.mode == "timeout":
-            raise asyncio.TimeoutError()
-        if _FakeAIWorker.mode == "error":
-            self.kwargs["on_ai_action"]()
-            raise RuntimeError("worker crashed")
-        self.kwargs["on_log"]("[dim]AI worker log[/dim]")
-        self.kwargs["on_ai_action"]()
-        await self.kwargs["on_endpoint"]("https://example.com/ai-ep")
-        await self.kwargs["on_endpoint"]("https://example.com/ai-ep")
-        await self.kwargs["on_endpoint"]("https://example.com/ai-bad")
-        return ["https://example.com/ai-ep"]
-
-
-class TestAiWorker:
-    @pytest.mark.asyncio
-    async def test_ai_worker_lifecycle_endpoints_and_actions(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_http(monkeypatch)
-        service, scanner, spider, _events, logs = _service()
-        log = MagicMock()
-        monkeypatch.setattr(scan_module, "logger", log)
-        ensure_backend = AsyncMock(return_value=SimpleNamespace(name="fake-backend"))
-        monkeypatch.setattr("pentool.services.ai.factory.ensure_backend", ensure_backend)
-        _FakeAIWorker.instances.clear()
-        _FakeAIWorker.mode = "success"
-        monkeypatch.setattr("pentool.modules.scanner.ai_worker.AIWorker", _FakeAIWorker)
-
-        async def fake_crawl(base_url, extra_headers=None, db_path=None, use_cache=True):
-            if "ai-bad" in base_url:
-                raise RuntimeError("crawl exploded")
-            return SpiderResult(base_url=base_url, pages=[base_url + "/p"])
-
-        spider.crawl = AsyncMock(side_effect=fake_crawl)
-        real_crawl_target = service._crawl_target
-
-        async def flaky_crawl_target(base_url, config, targets, forms):
-            if "ai-bad" in base_url:
-                raise RuntimeError("crawl exploded")
-            return await real_crawl_target(base_url, config, targets, forms)
-
-        service._crawl_target = flaky_crawl_target  # type: ignore[method-assign]
-        actions: list[int] = []
-        config = ScanConfig(
-            targets=["https://example.com"],
-            use_ai=True,
-            on_ai_action=lambda: actions.append(1),
-        )
-
-        await service._run_active_scan(config, ["https://example.com"], {})
-
-        ensure_backend.assert_awaited_once_with(_force=True)
-        worker = _FakeAIWorker.instances[0]
-        assert worker.kwargs["target_urls"] == ["https://example.com"]
-        assert worker.kwargs["tech_profile"] is None
-        assert worker._waf_bypass_queue is not None
-        assert isinstance(worker.kwargs["tech_ready_event"], asyncio.Event)
-        assert worker.kwargs["shared_techref"] == []
-        assert actions == [1]
-        assert any("AI endpoint: https://example.com/ai-ep — crawling" in line for line in logs)
-        assert any("AI: crawled 2 page(s) from https://example.com/ai-ep" in line for line in logs)
-        assert any("AI: added 1 discovered URL(s) to scan results" in line for line in logs)
-        assert any(line == "[dim]AI worker log[/dim]" for line in logs)
-        assert any(
-            "AI endpoint crawl error" in str(c) and str(c.args[1]) == "crawl exploded" for c in log.debug.call_args_list
-        )
-        crawled_urls = [call.args[0] for call in spider.crawl.await_args_list]
-        assert crawled_urls == ["https://example.com/ai-ep"]
-
-    @pytest.mark.asyncio
-    async def test_ai_worker_skipped_without_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_http(monkeypatch)
-        service, _scanner, _spider, _events, logs = _service()
-        monkeypatch.setattr("pentool.services.ai.factory.ensure_backend", AsyncMock(return_value=None))
-        _FakeAIWorker.instances.clear()
-        monkeypatch.setattr("pentool.modules.scanner.ai_worker.AIWorker", _FakeAIWorker)
-        log = MagicMock()
-        monkeypatch.setattr(scan_module, "logger", log)
-
-        findings = await service._run_active_scan(
-            ScanConfig(targets=["https://example.com"], use_ai=True), ["https://example.com"], {}
-        )
-
-        assert findings == []
-        assert _FakeAIWorker.instances == []
-        assert any("AIWORKER: skipped — backend not available" in str(c) for c in log.info.call_args_list)
-        assert not any("AI: added" in line for line in logs)
-
-    @pytest.mark.asyncio
-    async def test_ai_worker_init_error_is_logged(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_http(monkeypatch)
-        service, _scanner, _spider, _events, logs = _service()
-        monkeypatch.setattr("pentool.services.ai.factory.ensure_backend", AsyncMock(return_value=object()))
-        monkeypatch.setattr(
-            "pentool.modules.scanner.ai_worker.AIWorker", MagicMock(side_effect=RuntimeError("no ai worker"))
-        )
-        log = MagicMock()
-        monkeypatch.setattr(scan_module, "logger", log)
-
-        findings = await service._run_active_scan(
-            ScanConfig(targets=["https://example.com"], use_ai=True), ["https://example.com"], {}
-        )
-
-        assert findings == []
-        assert any("AIWorker init failed" in str(c) for c in log.warning.call_args_list)
-        assert any("AIWorker init error: no ai worker" in line for line in logs)
-
-    @pytest.mark.asyncio
-    async def test_ai_worker_timeout_and_generic_error_are_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_http(monkeypatch)
-        service, _scanner, _spider, _events, logs = _service()
-        monkeypatch.setattr("pentool.services.ai.factory.ensure_backend", AsyncMock(return_value=object()))
-        _FakeAIWorker.instances.clear()
-        monkeypatch.setattr("pentool.modules.scanner.ai_worker.AIWorker", _FakeAIWorker)
-        log = MagicMock()
-        monkeypatch.setattr(scan_module, "logger", log)
-
-        _FakeAIWorker.mode = "timeout"
-        findings = await service._run_active_scan(
-            ScanConfig(targets=["https://example.com"], use_ai=True), ["https://example.com"], {}
-        )
-        assert findings == []
-        assert any("AIWORKER: timed out" in str(c) for c in log.warning.call_args_list)
-
-        log.reset_mock()
-        _FakeAIWorker.mode = "error"
-        findings = await service._run_active_scan(
-            ScanConfig(targets=["https://example.com"], use_ai=True), ["https://example.com"], {}
-        )
-        assert findings == []
-        assert any(
-            "AIWORKER: result error" in str(c) and str(c.args[1]) == "worker crashed"
-            for c in log.warning.call_args_list
-        )
-        assert not any("AI: added" in line for line in logs)
 
 
 class TestCrawlTarget:
