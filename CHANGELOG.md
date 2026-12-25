@@ -4,6 +4,41 @@ All notable changes to `pentool-core` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-25
+
+Core fixes for scanner recall, budget/ML hooks and the refreshed package metadata.
+
+### Added
+
+- **ScanConfig budget fields** - `max_requests`, `max_requests_per_target`,
+  `max_requests_per_check` (defaults 200000 / 100000 / 30000) passed through
+  `ScanService` to `configure_engine` / `start_active_scan` (0/negative = unlimited).
+- **ML Phase 1/2 passthrough** - `ScanConfig` fields `early_stop_cap`, `payload_order`,
+  `ml_triage_mode`, `scan_stats_path` and `dedup_tasks` forwarded to the PRO scanner
+  engine; `get_scan_stats()` on `ScannerAPI` / `ScanOrchestrator` exposes the last run
+  summary.
+- **Per-request auth opt-out** - `ParsedRequest.skip_extra_headers` (respected by
+  `HTTPClient.send`; `HTTPClient.get/post` accept `skip_extra_headers=False`) so
+  stripped-auth/bypass probes are not re-authenticated by the shared `extra_headers`.
+- **README / package metadata refresh** - richer first screen (badges, what/why, package
+  table, verified quick usage, links), updated description/keywords/classifiers/URLs and
+  canonical AGPL-3.0 LICENSE text. This 0.7.1 upload also refreshes the stale 0.7.0
+  package description on PyPI (descriptions are immutable per release).
+
+### Fixed
+
+- **Auth/session**: verified session cookie and Set-Cookie propagation for active probes;
+  logout/static form actions and login endpoints skipped.
+- **Forms & crawl**: real form actions, final redirected URL capture, distinct path
+  targets kept (`/users/v1/<name>` path point; bWAPP SSRF seed reachable), reused
+  SiteMap/cache POST forms preserved.
+- **Metadata**: license file detected as AGPL-3.0 on GitHub.
+
+### Notes
+
+- `pentool` 0.7.1 and `pentool-mcp` 1.0.3 remain compatible (`pentool-core>=0.7,<0.8`).
+- `pentool-mcp` stays on its independent 1.0.x line (1.0.3, no change).
+
 ## [0.7.0] - 2026-12-24
 
 First stable release of `pentool-core` as a standalone package: the shared backend of

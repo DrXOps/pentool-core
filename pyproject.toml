@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pentool-core"
-version = "0.7.0"
+version = "0.7.1"
 description = "Shared core of Pentool: config, storage, API, services, scanner modules and proxy (no TUI dependencies)"
 authors = [
     {name = "Pentool Team", email = "support@pentool.pro"}
