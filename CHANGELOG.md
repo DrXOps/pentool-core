@@ -4,6 +4,12 @@ All notable changes to `pentool-core` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.2] - 2026-12-25
+
+Version alignment with `pentool` 0.7.2 (the `pentool update` CLI fix). No functional
+changes in `pentool-core`; the shared 0.7.x train keeps `pentool` and `pentool-core`
+versions equal (see `check_versions`).
+
 ## [0.7.1] - 2026-12-25
 
 Core fixes for scanner recall, budget/ML hooks and the refreshed package metadata.
