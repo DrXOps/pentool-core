@@ -173,7 +173,10 @@ class TestEngineIntegration:
             async def post(self, url, body="", headers=None):
                 return ParsedResponse(200, "OK", {}, USEFUL_BODY)
 
-        engine = ScanEngine(db_path=":memory:", http_client=FakeClient())
+        # Release default ml_triage_mode="enforce" drops this synthetic
+        # 200->200 "No Credentials Required" shape as broken_auth_auth_page
+        # noise; disable triage here to exercise the legacy detection path.
+        engine = ScanEngine(db_path=":memory:", http_client=FakeClient(), ml_triage_mode="off")
         engine.register_check(BrokenAuthCheck())
         req = _make_request(
             "http://target/admin",
