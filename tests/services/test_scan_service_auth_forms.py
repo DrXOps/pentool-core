@@ -381,3 +381,26 @@ def test_path_targets_for_distinct_resources_are_not_deduped_together() -> None:
     targets = service._filter_targets([users, books], explicit_targets=[users, books])
     assert users in targets
     assert books in targets
+
+
+@pytest.mark.asyncio
+async def test_books_path_and_bwapp_ssrf_loopback_seed_reach_active_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    books = "http://127.0.0.1:18088/books/v1/bookTitle1%27"
+    ssrf = "http://127.0.0.1:8082/ssrf.php?url=http%3A%2F%2F127.0.0.1%2F&form=submit"
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient(fail=True)
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _spider = _service()
+    config = ScanConfig(targets=[books, ssrf], reuse_sitemap=False)
+
+    filtered = service._filter_targets([books, ssrf], explicit_targets=[books, ssrf])
+    assert books in filtered
+    assert ssrf in filtered
+
+    await service._run_active_scan(config, [books, ssrf], {}, post_forms=[])
+
+    seed_urls = [req.url for req in scanner.seed_requests]
+    assert books in seed_urls
+    assert ssrf in seed_urls
