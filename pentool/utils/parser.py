@@ -14,6 +14,10 @@ class ParsedRequest:
     url: str
     headers: dict[str, str] = field(default_factory=dict)
     body: str = ""
+    # Set when a caller intentionally sends an unauthenticated request: the
+    # shared HTTPClient must not re-inject its extra_headers (e.g. session
+    # Cookie) into this request (broken-auth stripping probes).
+    skip_extra_headers: bool = False
 
     @property
     def host(self) -> str:

@@ -156,6 +156,18 @@ async def test_send_extra_headers_injected():
 
 
 @pytest.mark.asyncio
+async def test_send_skip_extra_headers_omits_auth_headers():
+    session = _fake_session(_fake_resp())
+    client = HTTPClient(extra_headers={"Cookie": "PHPSESSID=session"})
+    client._session = session
+    req = ParsedRequest(method="GET", url="http://x/", headers={"Accept": "*/*"}, skip_extra_headers=True)
+    await client.send(req)
+    send_headers = session.request.call_args.kwargs["headers"]
+    assert "Cookie" not in send_headers
+    assert send_headers["Accept"] == "*/*"
+
+
+@pytest.mark.asyncio
 async def test_send_proxy_url():
     session = _fake_session(_fake_resp())
     client = HTTPClient(proxy_url="http://proxy:8080")

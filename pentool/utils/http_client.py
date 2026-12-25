@@ -175,7 +175,7 @@ class HTTPClient:
             send_headers[k] = v
 
         # Inject extra headers (e.g., scan markers passed from scanner layer)
-        if self._extra_headers:
+        if self._extra_headers and not getattr(request, "skip_extra_headers", False):
             send_headers.update(self._extra_headers)
         # The open project's custom header goes on every request, overriding a
         # same-named header from the request or from extra_headers. An explicit
@@ -274,23 +274,32 @@ class HTTPClient:
         if self._session and not self._session.closed:
             await self._session.close()
 
-    async def get(self, url: str, headers: dict | None = None) -> "ParsedResponse":
+    async def get(self, url: str, headers: dict | None = None, *, skip_extra_headers: bool = False) -> "ParsedResponse":
         """Convenience method: GET request by URL."""
         req = ParsedRequest(
             method="GET",
             url=url,
             headers=headers or {},
             body="",
+            skip_extra_headers=skip_extra_headers,
         )
         return await self.send(req)
 
-    async def post(self, url: str, body: str = "", headers: dict | None = None) -> "ParsedResponse":
+    async def post(
+        self,
+        url: str,
+        body: str = "",
+        headers: dict | None = None,
+        *,
+        skip_extra_headers: bool = False,
+    ) -> "ParsedResponse":
         """Convenience method: POST request by URL."""
         req = ParsedRequest(
             method="POST",
             url=url,
             headers=headers or {"Content-Type": "application/x-www-form-urlencoded"},
             body=body,
+            skip_extra_headers=skip_extra_headers,
         )
         return await self.send(req)
 
