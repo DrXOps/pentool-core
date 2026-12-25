@@ -416,6 +416,7 @@ def test_phase1_config_defaults_preserve_behaviour() -> None:
     assert config.ml_triage_mode == "off"
     assert config.stats_path == ""
     assert config.scan_stats_path == ""
+    assert config.dedup_tasks is False
 
     service, scanner, _ = _service()
     service._configure_engine(config, None)
@@ -423,6 +424,7 @@ def test_phase1_config_defaults_preserve_behaviour() -> None:
     assert scanner.configured["payload_order"] is False
     assert scanner.configured["ml_triage_mode"] == "off"
     assert scanner.configured["scan_stats_path"] == ""
+    assert scanner.configured["dedup_tasks"] is False
 
 
 @pytest.mark.asyncio
@@ -441,6 +443,7 @@ async def test_phase1_overrides_are_forwarded_to_engine(monkeypatch: pytest.Monk
             payload_order="prior",
             ml_triage_mode="advisory",
             scan_stats_path=stats_path,
+            dedup_tasks=True,
         )
     )
 
@@ -448,6 +451,7 @@ async def test_phase1_overrides_are_forwarded_to_engine(monkeypatch: pytest.Monk
     assert scanner.configured["payload_order"] == "prior"
     assert scanner.configured["ml_triage_mode"] == "advisory"
     assert scanner.configured["scan_stats_path"] == stats_path
+    assert scanner.configured["dedup_tasks"] is True
 
     # PRO kwarg is scan_stats_path; stats_path is a backwards-compatible alias.
     service._configure_engine(ScanConfig(targets=[], stats_path=str(tmp_path / "direct.json")), None)
@@ -461,7 +465,13 @@ async def test_stats_file_written_by_engine_is_exposed_in_service_event_and_log(
     stats_path = tmp_path / "scan_stats.json"
     stats_payload = {
         "tasks": [{"check_name": "xss", "attempts_sent": 3, "hit_index": 2, "stop_reason": "done"}],
-        "summary": {"tasks": 1, "by_stop_reason": {"done": 1}},
+        "summary": {
+            "tasks_total": 1,
+            "by_stop_reason": {"done": 1},
+            "duplicate_groups": 4,
+            "dedup_saved": 7,
+            "dedup_applied": False,
+        },
     }
     _no_cache(monkeypatch)
     http = _FakeHttpClient()
@@ -492,6 +502,7 @@ async def test_stats_file_written_by_engine_is_exposed_in_service_event_and_log(
     finished = [e for e in events if isinstance(e, ScanFinished)]
     assert finished and finished[-1].scan_stats == stats_payload
     assert any("STATS" in line and str(stats_path) in line for line in logs)
+    assert any("dedup_saved=7" in line and "duplicate_groups=4" in line for line in logs)
 
 
 @pytest.mark.asyncio
@@ -545,6 +556,7 @@ def test_phase1_kwargs_are_skipped_when_facade_lacks_them() -> None:
             payload_order="prior",
             ml_triage_mode="enforce",
             scan_stats_path="/tmp/stats.json",
+            dedup_tasks=True,
         ),
         None,
     )
@@ -552,4 +564,5 @@ def test_phase1_kwargs_are_skipped_when_facade_lacks_them() -> None:
     assert "payload_order" not in facade.kwargs
     assert "ml_triage_mode" not in facade.kwargs
     assert "scan_stats_path" not in facade.kwargs
+    assert "dedup_tasks" not in facade.kwargs
     assert facade.kwargs["max_requests"] == 200000

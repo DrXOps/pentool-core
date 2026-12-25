@@ -71,6 +71,7 @@ class ScanConfig:
     ml_triage_mode: str = "off"  # "off" | "advisory" | "enforce"
     stats_path: str = ""  # non-empty: PRO writes per-task JSON stats here
     scan_stats_path: str = ""  # core alias for stats_path (same effective path)
+    dedup_tasks: bool = False  # Phase-2 template task dedup; False = dry-run/off
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
     use_ai: bool = False
@@ -734,6 +735,7 @@ class ScanService(BaseService):
             "payload_order": config.payload_order,
             "ml_triage_mode": config.ml_triage_mode,
             "scan_stats_path": effective_stats_path,
+            "dedup_tasks": config.dedup_tasks,
         }
         try:
             import inspect
@@ -790,12 +792,21 @@ class ScanService(BaseService):
                 )
                 findings = summary.get("findings_total", stats.get("findings_total"))
                 attempts = summary.get("attempts_total", stats.get("attempts_total"))
+                dedup_saved = summary.get("dedup_saved", stats.get("dedup_saved"))
+                dedup_groups = summary.get("duplicate_groups", stats.get("duplicate_groups"))
+                dedup_applied = summary.get("dedup_applied", stats.get("dedup_applied"))
                 if tasks is not None:
                     detail += f" tasks={tasks}"
                 if findings is not None:
                     detail += f" findings={findings}"
                 if attempts is not None:
                     detail += f" attempts={attempts}"
+                if dedup_saved is not None:
+                    detail += f" dedup_saved={dedup_saved}"
+                if dedup_groups is not None:
+                    detail += f" duplicate_groups={dedup_groups}"
+                if dedup_applied is not None:
+                    detail += f" dedup_applied={dedup_applied}"
             if path:
                 self._log(f"[dim]STATS[/dim] {path}{detail}")
             elif stats:
