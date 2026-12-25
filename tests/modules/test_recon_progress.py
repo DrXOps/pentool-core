@@ -59,7 +59,6 @@ def _runner(**kwargs) -> DiscoveryRunner:  # noqa: ANN003
     kwargs.setdefault("resolver", _Resolver())
     kwargs.setdefault("crt_client", _Crt())
     kwargs.setdefault("concurrency", 4)
-    kwargs.setdefault("enable_ai", False)
     kwargs.setdefault("auto_scope", False)
     return DiscoveryRunner(**kwargs)
 

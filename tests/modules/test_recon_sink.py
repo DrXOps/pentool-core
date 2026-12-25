@@ -97,7 +97,6 @@ def _runner(sink: FakeSink) -> DiscoveryRunner:
         resolver=_FakeResolver(),
         crt_client=_Crt(),
         sink=sink,
-        enable_ai=False,
         auto_scope=False,
         concurrency=2,
     )
@@ -147,7 +146,6 @@ async def test_a_stopped_run_still_hands_the_partial_report_to_the_sink() -> Non
         crt_client=_Crt(),
         sink=sink,
         control=control,
-        enable_ai=False,
         auto_scope=False,
     )
 
