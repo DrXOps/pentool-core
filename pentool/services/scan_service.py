@@ -65,13 +65,13 @@ class ScanConfig:
     max_requests: int = 200000
     max_requests_per_target: int = 100000
     max_requests_per_check: int = 30000
-    # Phase-1 ML integration hooks (all default to current/off behaviour).
-    early_stop_cap: int = 0  # 0 = off; >0 max attempts per (request-point × check) without a hit
-    payload_order: bool | str = False  # False/"off" or "prior" (PRO also accepts True/False)
-    ml_triage_mode: str = "off"  # "off" | "advisory" | "enforce"
+    # Phase-1 ML integration hooks (0.7.1 release defaults; explicit off still supported).
+    early_stop_cap: int = 12  # 0 = off; >0 max attempts per (request-point × check) without a hit
+    payload_order: bool | str = "prior"  # "prior" or False/"off" (PRO also accepts True/False)
+    ml_triage_mode: str = "enforce"  # "off" | "advisory" | "enforce"
     stats_path: str = ""  # non-empty: PRO writes per-task JSON stats here
     scan_stats_path: str = ""  # core alias for stats_path (same effective path)
-    dedup_tasks: bool = False  # Phase-2 template task dedup; False = dry-run/off
+    dedup_tasks: bool = True  # Phase-2 template task dedup; False = dry-run/off
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
     use_ai: bool = False

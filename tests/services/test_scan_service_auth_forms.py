@@ -409,21 +409,37 @@ async def test_books_path_and_bwapp_ssrf_loopback_seed_reach_active_scan(
     assert ssrf in seed_urls
 
 
-def test_phase1_config_defaults_preserve_behaviour() -> None:
+def test_phase1_config_release_defaults() -> None:
     config = ScanConfig(targets=[])
-    assert config.early_stop_cap == 0
-    assert config.payload_order is False
-    assert config.ml_triage_mode == "off"
+    assert config.early_stop_cap == 12
+    assert config.payload_order == "prior"
+    assert config.ml_triage_mode == "enforce"
     assert config.stats_path == ""
     assert config.scan_stats_path == ""
-    assert config.dedup_tasks is False
+    assert config.dedup_tasks is True
 
+    service, scanner, _ = _service()
+    service._configure_engine(config, None)
+    assert scanner.configured["early_stop_cap"] == 12
+    assert scanner.configured["payload_order"] == "prior"
+    assert scanner.configured["ml_triage_mode"] == "enforce"
+    assert scanner.configured["scan_stats_path"] == ""
+    assert scanner.configured["dedup_tasks"] is True
+
+
+def test_phase1_explicit_off_overrides_are_forwarded() -> None:
+    config = ScanConfig(
+        targets=[],
+        early_stop_cap=0,
+        payload_order=False,
+        ml_triage_mode="off",
+        dedup_tasks=False,
+    )
     service, scanner, _ = _service()
     service._configure_engine(config, None)
     assert scanner.configured["early_stop_cap"] == 0
     assert scanner.configured["payload_order"] is False
     assert scanner.configured["ml_triage_mode"] == "off"
-    assert scanner.configured["scan_stats_path"] == ""
     assert scanner.configured["dedup_tasks"] is False
 
 
