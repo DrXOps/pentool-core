@@ -45,6 +45,17 @@ async def test_send_basic_and_response():
 
 
 @pytest.mark.asyncio
+async def test_send_records_final_url_after_redirects():
+    resp = _fake_resp(body=b"login")
+    resp.url = "http://example.com/login.php"
+    session = _fake_session(resp)
+    client = HTTPClient()
+    client._session = session
+    parsed = await client.send(ParsedRequest(method="GET", url="http://example.com/vulnerabilities/ai/", headers={}))
+    assert parsed.url == "http://example.com/login.php"
+
+
+@pytest.mark.asyncio
 async def test_send_preserves_all_set_cookie_headers():
     from multidict import CIMultiDict
 

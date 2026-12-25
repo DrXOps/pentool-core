@@ -861,7 +861,7 @@ class AsyncSpider:
         for form in _iter_forms(soup):
             action = form.get("action") or page_url
             action = urljoin(page_url, action)
-            if is_session_destructive_url(action):
+            if is_session_destructive_url(action) or is_auth_entry_url(action):
                 continue
             method = (form.get("method", "GET") or "GET").upper()
             fields: list[FormField] = []

@@ -227,6 +227,15 @@ class HTTPClient:
             except Exception:
                 logger.debug("HTTPClient: could not preserve Set-Cookie headers", exc_info=True)
                 set_cookies = []
+            final_url = ""
+            try:
+                raw_url = resp.url
+                if isinstance(raw_url, str):
+                    final_url = raw_url
+                elif isinstance(getattr(raw_url, "scheme", None), str) and raw_url.scheme:
+                    final_url = str(raw_url)
+            except Exception:
+                final_url = ""
             parsed_resp = ParsedResponse(
                 status=resp.status,
                 reason=resp.reason or "",
@@ -234,6 +243,7 @@ class HTTPClient:
                 body=resp_body,
                 _raw_body=resp_body_bytes,
                 set_cookies=set_cookies,
+                url=final_url,
             )
 
         if self._on_request_sent:

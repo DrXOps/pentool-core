@@ -39,6 +39,7 @@ def test_parse_html_drops_logout_and_login_links_and_logout_forms() -> None:
     <a href="/login.php">Login</a>
     <a href="login.php">Fabricated relative login</a>
     <form action="/logout.php" method="post"><input name="x" value="1"></form>
+    <form action="/login.php" method="post"><input name="username" value="u"></form>
     <form action="/search" method="get"><input name="q" value="test"></form>
     </body></html>"""
     links, forms, _js = spider._parse_html(html, "http://lab.test/", "lab.test")
@@ -46,6 +47,17 @@ def test_parse_html_drops_logout_and_login_links_and_logout_forms() -> None:
     assert not any("logout" in link.lower() for link in links)
     assert not any("login" in link.lower() for link in links)
     assert [form.action for form in forms] == ["http://lab.test/search"]
+
+
+def test_parse_html_form_without_action_uses_page_url() -> None:
+    spider = AsyncSpider()
+    html = """<html><body>
+    <form method="post"><input name="ip" value="127.0.0.1"></form>
+    </body></html>"""
+    _links, forms, _js = spider._parse_html(html, "http://lab.test/vulnerabilities/exec/", "lab.test")
+    assert len(forms) == 1
+    assert forms[0].action == "http://lab.test/vulnerabilities/exec/"
+    assert "login.php" not in forms[0].action
 
 
 @pytest.mark.asyncio

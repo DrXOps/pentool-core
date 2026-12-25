@@ -62,9 +62,9 @@ class ScanConfig:
     app_path: str = "/index.php"
     login_fields: dict[str, str] | None = None
     json_token_field: str = "auth_token"
-    max_requests: int = 100000
-    max_requests_per_target: int = 50000
-    max_requests_per_check: int = 20000
+    max_requests: int = 200000
+    max_requests_per_target: int = 100000
+    max_requests_per_check: int = 30000
     hybrid_js: bool = False
     on_total_estimate: Callable[[int], None] | None = None
     use_ai: bool = False
@@ -310,7 +310,15 @@ class ScanService(BaseService):
                 body = getattr(resp, "body", "") or ""
                 if not body or "<form" not in body.lower():
                     continue
-                for html_form in parse_html_forms(body, url):
+                # Resolve relative form actions against the final URL (after
+                # redirects), not the requested URL. If the response landed on
+                # a login/logout page, its form is not a target form and
+                # resolving "login.php" against /vulnerabilities/<x>/ would
+                # fabricate /vulnerabilities/<x>/login.php 404s.
+                final_url = getattr(resp, "url", "") or url
+                if is_session_destructive_url(final_url) or is_auth_entry_url(final_url):
+                    continue
+                for html_form in parse_html_forms(body, final_url):
                     if html_form.method != "POST":
                         continue
                     action = html_form.action or url

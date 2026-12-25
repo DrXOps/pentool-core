@@ -243,15 +243,16 @@ class TestSpiderInternals:
     def test_parse_html_extracts_forms(self):
         spider = AsyncSpider()
         html = """<html><body>
-        <form action="/login" method="POST">
+        <form action="/profile" method="POST">
             <input name="username" type="text">
             <input name="password" type="password">
-            <input type="submit" value="Login">
+            <input type="submit" value="Save">
         </form>
         </body></html>"""
         links, forms, js = spider._parse_html(html, "https://example.com/", "example.com")
         assert len(forms) == 1
         assert forms[0].method == "POST"
+        assert forms[0].action == "https://example.com/profile"
         assert any(f.name == "username" for f in forms[0].fields)
         assert any(f.name == "password" for f in forms[0].fields)
 

@@ -52,6 +52,8 @@ class ParsedResponse:
     # All Set-Cookie header values, in wire order (HTTPClient preserves them
     # here because ``headers`` is a plain dict and collapses duplicates).
     set_cookies: list[str] = field(default_factory=list)
+    # Final URL after redirects (empty for parsed/raw responses where unknown).
+    url: str = ""
 
 
 def response_raw_from_parsed(resp: ParsedResponse) -> str:

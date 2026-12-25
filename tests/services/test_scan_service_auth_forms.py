@@ -58,9 +58,16 @@ class _FakeSpider:
 
 
 class _FakeHttpClient:
-    def __init__(self, pages: dict[str, str] | None = None, *, fail: bool = False) -> None:
+    def __init__(
+        self,
+        pages: dict[str, str] | None = None,
+        *,
+        fail: bool = False,
+        response_urls: dict[str, str] | None = None,
+    ) -> None:
         self.pages = pages or {}
         self.fail = fail
+        self.response_urls = response_urls or {}
         self.requests: list[ParsedRequest] = []
         self.closed = 0
 
@@ -74,6 +81,7 @@ class _FakeHttpClient:
             reason="OK",
             headers={"Content-Type": "text/html"},
             body=body,
+            url=self.response_urls.get(request.url, ""),
         )
 
     async def close(self) -> None:
@@ -257,9 +265,9 @@ async def test_request_budget_defaults_and_overrides_forwarded_to_engine(monkeyp
     service, scanner, _ = _service()
 
     await service.run(ScanConfig(targets=["https://lab.test/"], reuse_sitemap=False))
-    assert scanner.configured["max_requests"] == 100000
-    assert scanner.configured["max_requests_per_target"] == 50000
-    assert scanner.configured["max_requests_per_check"] == 20000
+    assert scanner.configured["max_requests"] == 200000
+    assert scanner.configured["max_requests_per_target"] == 100000
+    assert scanner.configured["max_requests_per_check"] == 30000
 
     scanner.configured = {}
     await service.run(
@@ -323,3 +331,53 @@ async def test_destructive_logout_urls_are_filtered_from_targets_and_form_fetch(
     assert not any("login.php" in url for url in urls)
     assert not any("logout.php" in req.url for req in http.requests)
     assert not any("login.php" in req.url for req in http.requests)
+
+
+@pytest.mark.asyncio
+async def test_form_fetch_landing_on_login_page_does_not_fabricate_dir_login_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested = "https://lab.test/vulnerabilities/ai/"
+    login_html = (
+        '<form method="post" action="login.php">'
+        '<input type="text" name="username"><input type="password" name="password">'
+        '<input type="submit" name="Login" value="Login"></form>'
+    )
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient(
+        pages={requested: login_html},
+        response_urls={requested: "https://lab.test/login.php"},
+    )
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+
+    await service.run(ScanConfig(targets=[requested], reuse_sitemap=False))
+
+    urls = [req.url for req in scanner.seed_requests]
+    assert not any("login.php" in url for url in urls)
+    assert not any("/vulnerabilities/ai/login.php" in url for url in urls)
+
+
+@pytest.mark.asyncio
+async def test_form_without_action_uses_requested_page_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = "https://lab.test/vulnerabilities/exec/"
+    html = '<form method="post"><input type="text" name="ip" value="127.0.0.1"></form>'
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient(pages={target: html}, response_urls={target: target})
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, scanner, _ = _service()
+
+    await service.run(ScanConfig(targets=[target], reuse_sitemap=False))
+
+    posts = [req for req in scanner.seed_requests if req.method == "POST"]
+    assert [req.url for req in posts] == [target]
+    assert "ip=127.0.0.1" in posts[0].body
+
+
+def test_path_targets_for_distinct_resources_are_not_deduped_together() -> None:
+    service, _scanner, _spider = _service()
+    users = "http://127.0.0.1:18088/users/v1/name1%27"
+    books = "http://127.0.0.1:18088/books/v1/bookTitle1%27"
+    targets = service._filter_targets([users, books], explicit_targets=[users, books])
+    assert users in targets
+    assert books in targets
