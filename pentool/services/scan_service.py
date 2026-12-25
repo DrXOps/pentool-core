@@ -1005,6 +1005,9 @@ class ScanService(BaseService):
         all_scan_targets: list[str],
         all_forms: list,
     ) -> None:
+        if self._spider is None:
+            logger.debug("ScanService._crawl_target: no spider configured; skipping crawl for %s", base_url)
+            return
         try:
             parsed = urlparse(base_url)
             if parsed.port == 443 and parsed.scheme == "https":

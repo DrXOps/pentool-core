@@ -409,6 +409,22 @@ async def test_books_path_and_bwapp_ssrf_loopback_seed_reach_active_scan(
     assert ssrf in seed_urls
 
 
+@pytest.mark.asyncio
+async def test_crawl_target_without_spider_skips_silently(monkeypatch: pytest.MonkeyPatch) -> None:
+    scanner = _FakeScanner()
+    service = ScanService(scanner, None, EventBus())
+    log = MagicMock()
+    monkeypatch.setattr("pentool.services.scan_service.logger", log)
+    targets: list[str] = []
+    forms: list = []
+
+    await service._crawl_target("https://lab.test/", ScanConfig(targets=["https://lab.test/"]), targets, forms)
+
+    assert targets == []
+    assert forms == []
+    log.warning.assert_not_called()
+
+
 def test_phase1_config_release_defaults() -> None:
     config = ScanConfig(targets=[])
     assert config.early_stop_cap == 12
