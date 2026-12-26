@@ -97,6 +97,10 @@ class ScanService(BaseService):
         self.scan_stats: dict = {}
         self.last_scan_stats: dict = {}
         self.scan_stats_path: str = ""
+        self.session_verified: bool | None = None
+        self.stop_reason: str | None = None
+        self._session_verified: bool | None = None
+        self._stop_reason: str | None = None
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -114,6 +118,10 @@ class ScanService(BaseService):
         self.scan_stats = {}
         self.last_scan_stats = {}
         self.scan_stats_path = ""
+        self.session_verified = None
+        self.stop_reason = None
+        self._session_verified = None
+        self._stop_reason = None
         from pentool.services.custom_header import load_and_apply
 
         await load_and_apply(config.db_path)
@@ -780,6 +788,25 @@ class ScanService(BaseService):
                 logger.debug("ScanService: scan stats file unreadable: %s", path, exc_info=True)
         self.scan_stats = stats
         self.last_scan_stats = stats
+        summary_block = stats.get("summary") if isinstance(stats.get("summary"), dict) else {}
+        session_verified = stats.get("session_verified", summary_block.get("session_verified"))
+        stop_reason = stats.get("stop_reason", summary_block.get("stop_reason"))
+        if session_verified is not None:
+            self.session_verified = bool(session_verified)
+            self._session_verified = self.session_verified
+        if stop_reason is not None:
+            self.stop_reason = str(stop_reason)
+            self._stop_reason = self.stop_reason
+        if session_verified is not None or stop_reason is not None:
+            self._log(
+                f"[yellow]SESSION[/yellow] session_verified={self.session_verified} "
+                f"stop_reason={self.stop_reason}"
+            )
+            logger.info(
+                "SCAN_SESSION: session_verified=%s stop_reason=%s",
+                self.session_verified,
+                self.stop_reason,
+            )
         if stats or path:
             detail = ""
             if stats:

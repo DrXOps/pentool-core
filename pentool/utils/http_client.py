@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import socket
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -54,6 +55,80 @@ def get_dns_overrides() -> dict[str, str]:
     for h in expired:
         del _DNS_OVERRIDE[h]
     return {h: ip for h, (ip, _) in _DNS_OVERRIDE.items()}
+
+
+class CookieJar:
+    """Host:port-scoped cookie jar fed only by ``ParsedResponse.set_cookies``.
+
+    Each host:port keeps an ordered ``name -> value`` mapping; a repeated name
+    overwrites the previous value. Domain attributes beyond the request host
+    are intentionally ignored (strict host:port scope).
+    """
+
+    def __init__(self) -> None:
+        self._by_scope: dict[str, dict[str, str]] = {}
+
+    @staticmethod
+    def _scope(url: str) -> str:
+        try:
+            parsed = urlparse(url or "")
+        except ValueError:
+            return ""
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return ""
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        return f"{host}:{port}"
+
+    @staticmethod
+    def _parse_set_cookie(raw: object) -> tuple[str, str] | None:
+        if not isinstance(raw, str):
+            return None
+        head = raw.split(";", 1)[0].strip()
+        if "=" not in head:
+            return None
+        name, _, value = head.partition("=")
+        name = name.strip()
+        if not name:
+            return None
+        return name, value.strip()
+
+    def update_from_response(self, url: str, set_cookies: object) -> None:
+        scope = self._scope(url)
+        if not scope:
+            return
+        if isinstance(set_cookies, str):
+            values: list[object] = [set_cookies]
+        elif isinstance(set_cookies, (list, tuple, set)):
+            values = list(set_cookies)
+        else:
+            values = []
+        if not values:
+            return
+        jar = self._by_scope.setdefault(scope, {})
+        for raw in values:
+            parsed = self._parse_set_cookie(raw)
+            if parsed is not None:
+                jar[parsed[0]] = parsed[1]
+
+    def cookies_for(self, url: str) -> dict[str, str]:
+        return dict(self._by_scope.get(self._scope(url), {}))
+
+    def has_cookies(self, url: str) -> bool:
+        return bool(self._by_scope.get(self._scope(url)))
+
+    def merge_cookie_header(self, url: str, explicit_header: str) -> str:
+        """Merge jar cookies with an explicit Cookie header (explicit wins by name)."""
+        merged = self.cookies_for(url)
+        for part in (explicit_header or "").split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            name, _, value = part.partition("=")
+            name = name.strip()
+            if name:
+                merged[name] = value.strip()
+        return "; ".join(f"{name}={value}" for name, value in merged.items())
 
 
 class _OverrideResolver:
@@ -118,6 +193,7 @@ class HTTPClient:
         # client created before the project switch (or before Save) still sends
         # the current header without being rebuilt.
         self._extra_headers = extra_headers or {}
+        self._cookie_jar = CookieJar()
         self._session: aiohttp.ClientSession | None = None
         self._dns_override_enabled: bool = False  # set True to use _OverrideResolver
         #: Whether the current session was built with `_OverrideResolver`.
@@ -149,6 +225,7 @@ class HTTPClient:
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=self._timeout,
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
             self._session_uses_override = want_override
         return self._session
@@ -185,6 +262,17 @@ class HTTPClient:
         custom_headers = _get_custom_headers()
         if custom_headers:
             send_headers.update(custom_headers)
+
+        # Attach session cookies from the host-scoped jar. Explicit Cookie
+        # headers (request/extra/custom) win by name; jar cookies fill the rest.
+        cookie_key = next((k for k in send_headers if str(k).lower() == "cookie"), None)
+        explicit_cookie = str(send_headers.get(cookie_key, "")) if cookie_key else ""
+        merged_cookie = self._cookie_jar.merge_cookie_header(request.url, explicit_cookie)
+        if merged_cookie:
+            if cookie_key:
+                send_headers[cookie_key] = merged_cookie
+            else:
+                send_headers["Cookie"] = merged_cookie
 
         body_data = request.body.encode("utf-8") if request.body else None
         kwargs: dict = {
@@ -246,10 +334,17 @@ class HTTPClient:
                 url=final_url,
             )
 
+        # Keep the host-scoped jar in sync with every Set-Cookie value.
+        self._cookie_jar.update_from_response(final_url or request.url, parsed_resp.set_cookies)
+
         if self._on_request_sent:
             self._on_request_sent(request, parsed_resp)
 
         return parsed_resp
+
+    def has_cookies(self, url: str) -> bool:
+        """True when the jar holds at least one cookie for *url*'s host:port."""
+        return self._cookie_jar.has_cookies(url)
 
     async def send_raw(self, raw_request: str) -> ParsedResponse:
         from pentool.utils.parser import parse_http_request
