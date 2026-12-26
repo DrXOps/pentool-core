@@ -77,7 +77,12 @@ class CookieJar:
         host = (parsed.hostname or "").lower()
         if not host:
             return ""
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        except ValueError:
+            # Malformed/out-of-range port: fall back to the scheme default
+            # instead of raising from urlparse.port.
+            port = 443 if parsed.scheme.lower() == "https" else 80
         return f"{host}:{port}"
 
     @staticmethod
@@ -166,6 +171,37 @@ class _OverrideResolver:
 
     async def close(self) -> None:
         await self._default.close()
+
+
+def _extract_set_cookies(headers: object) -> list[str]:
+    """Return every Set-Cookie header value from a headers mapping (never collapse)."""
+    if not headers:
+        return []
+    values: list[str] = []
+    try:
+        getall = getattr(headers, "getall", None)
+        if callable(getall):
+            try:
+                values = [str(value) for value in getall("Set-Cookie", [])]
+            except TypeError:
+                values = [str(value) for value in getall("Set-Cookie")]
+    except Exception:
+        logger.debug("HTTPClient: could not read Set-Cookie via getall", exc_info=True)
+        values = []
+    if values:
+        return values
+    try:
+        items = headers.items() if hasattr(headers, "items") else []
+    except Exception:
+        items = []
+    for key, value in items:
+        if str(key).lower() != "set-cookie":
+            continue
+        if isinstance(value, (list, tuple)):
+            values.extend(str(item) for item in value)
+        else:
+            values.append(str(value))
+    return values
 
 
 class HTTPClient:
@@ -265,14 +301,17 @@ class HTTPClient:
 
         # Attach session cookies from the host-scoped jar. Explicit Cookie
         # headers (request/extra/custom) win by name; jar cookies fill the rest.
-        cookie_key = next((k for k in send_headers if str(k).lower() == "cookie"), None)
-        explicit_cookie = str(send_headers.get(cookie_key, "")) if cookie_key else ""
-        merged_cookie = self._cookie_jar.merge_cookie_header(request.url, explicit_cookie)
-        if merged_cookie:
-            if cookie_key:
-                send_headers[cookie_key] = merged_cookie
-            else:
-                send_headers["Cookie"] = merged_cookie
+        # Requests with skip_extra_headers=True are auth-stripped probes (e.g.
+        # broken_auth): the jar must not re-introduce the session cookie.
+        if not getattr(request, "skip_extra_headers", False):
+            cookie_key = next((k for k in send_headers if str(k).lower() == "cookie"), None)
+            explicit_cookie = str(send_headers.get(cookie_key, "")) if cookie_key else ""
+            merged_cookie = self._cookie_jar.merge_cookie_header(request.url, explicit_cookie)
+            if merged_cookie:
+                if cookie_key:
+                    send_headers[cookie_key] = merged_cookie
+                else:
+                    send_headers["Cookie"] = merged_cookie
 
         body_data = request.body.encode("utf-8") if request.body else None
         kwargs: dict = {
@@ -294,27 +333,14 @@ class HTTPClient:
                 resp_body = resp_body_bytes.decode("utf-8", errors="replace")
 
             resp_headers = dict(resp.headers)
-            set_cookies: list[str] = []
+            final_cookies = _extract_set_cookies(resp.headers)
+            history: list[object] = []
             try:
-                raw_headers = resp.headers
-                getall = getattr(raw_headers, "getall", None)
-                if callable(getall):
-                    try:
-                        set_cookies = [str(value) for value in getall("Set-Cookie", [])]
-                    except TypeError:
-                        set_cookies = [str(value) for value in getall("Set-Cookie")]
-                if not set_cookies:
-                    items = raw_headers.items() if hasattr(raw_headers, "items") else []
-                    for key, value in items:
-                        if str(key).lower() != "set-cookie":
-                            continue
-                        if isinstance(value, (list, tuple)):
-                            set_cookies.extend(str(item) for item in value)
-                        else:
-                            set_cookies.append(str(value))
+                raw_history = getattr(resp, "history", None)
+                if isinstance(raw_history, (list, tuple)):
+                    history = list(raw_history)
             except Exception:
-                logger.debug("HTTPClient: could not preserve Set-Cookie headers", exc_info=True)
-                set_cookies = []
+                history = []
             final_url = ""
             try:
                 raw_url = resp.url
@@ -324,6 +350,21 @@ class HTTPClient:
                     final_url = str(raw_url)
             except Exception:
                 final_url = ""
+            # Cookies set on intermediate redirects are still part of the
+            # session (aiohttp follows redirects internally, so only
+            # resp.history exposes the 3xx Set-Cookie headers).
+            history_cookies: list[str] = []
+            for hop in history:
+                try:
+                    hop_cookies = _extract_set_cookies(getattr(hop, "headers", None))
+                    if not hop_cookies:
+                        continue
+                    history_cookies.extend(hop_cookies)
+                    hop_url = str(getattr(hop, "url", "") or "") or request.url
+                    self._cookie_jar.update_from_response(hop_url, hop_cookies)
+                except Exception:
+                    logger.debug("HTTPClient: could not read redirect Set-Cookie", exc_info=True)
+            set_cookies = history_cookies + final_cookies
             parsed_resp = ParsedResponse(
                 status=resp.status,
                 reason=resp.reason or "",
@@ -335,7 +376,7 @@ class HTTPClient:
             )
 
         # Keep the host-scoped jar in sync with every Set-Cookie value.
-        self._cookie_jar.update_from_response(final_url or request.url, parsed_resp.set_cookies)
+        self._cookie_jar.update_from_response(final_url or request.url, final_cookies)
 
         if self._on_request_sent:
             self._on_request_sent(request, parsed_resp)
@@ -345,6 +386,10 @@ class HTTPClient:
     def has_cookies(self, url: str) -> bool:
         """True when the jar holds at least one cookie for *url*'s host:port."""
         return self._cookie_jar.has_cookies(url)
+
+    def reset_cookies(self) -> None:
+        """Drop all cookies from the jar (used to isolate one scan's session)."""
+        self._cookie_jar = CookieJar()
 
     async def send_raw(self, raw_request: str) -> ParsedResponse:
         from pentool.utils.parser import parse_http_request

@@ -39,6 +39,22 @@ SCANNER_PRO_REQUIRED_MSG = (
 )
 
 
+def _coerce_bool(value: object) -> bool:
+    """Parse booleans honestly (``"false"`` must not become True via bool())."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        return False
+    return bool(value)
+
+
 @dataclass
 class ScanConfig:
     targets: list[str]
@@ -792,7 +808,7 @@ class ScanService(BaseService):
         session_verified = stats.get("session_verified", summary_block.get("session_verified"))
         stop_reason = stats.get("stop_reason", summary_block.get("stop_reason"))
         if session_verified is not None:
-            self.session_verified = bool(session_verified)
+            self.session_verified = _coerce_bool(session_verified)
             self._session_verified = self.session_verified
         if stop_reason is not None:
             self.stop_reason = str(stop_reason)
@@ -871,6 +887,11 @@ class ScanService(BaseService):
         from pentool.utils.http_client import get_shared_http_client
 
         http_client = get_shared_http_client(follow_redirects=True, extra_headers=auth_headers, cfg=get_config())
+        reset_cookies = getattr(http_client, "reset_cookies", None)
+        if callable(reset_cookies):
+            # One cookie jar per scan: a shared client must not leak a session
+            # (or a stale session flag) from a previous scan into this run.
+            reset_cookies()
         self._configure_engine(config, http_client)
         if not self._scope_rules:
             self._scope_rules = list({(urlparse(u).netloc or "").lower() for u in config.targets} - {""})

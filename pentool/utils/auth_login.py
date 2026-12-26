@@ -166,9 +166,13 @@ def _session_cookie(response: object, preferred: str = "PHPSESSID") -> tuple[str
 
 def _looks_like_login_page(body: str) -> bool:
     lower = (body or "").lower()
-    if re.search(r"<input\b[^>]*type\s*=\s*['\"]?password", lower):
+    if re.search(r"<input\b[^>]*type\s*=\s*['\"]?password(?:['\"]|(?=[\s/>]))", lower):
         return True
-    if "<form" in lower and re.search(r"<input\b[^>]*name\s*=\s*['\"]?(?:password|pass|pwd|passwd)['\"]?", lower):
+    if "<form" in lower and re.search(
+        r"<input\b[^>]*name\s*=\s*(?:['\"](?:password|pass|pwd|passwd)['\"]"
+        r"|(?:password|pass|pwd|passwd)(?=[\s/>]))",
+        lower,
+    ):
         return True
     return False
 

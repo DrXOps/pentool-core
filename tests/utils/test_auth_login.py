@@ -381,3 +381,22 @@ async def test_lowercase_set_cookie_header_is_parsed() -> None:
         http_client=client,
     )
     assert headers == {"Cookie": "PHPSESSID=lower2"}
+
+
+@pytest.mark.asyncio
+async def test_password_like_field_name_does_not_look_like_login_page() -> None:
+    client = _FakeClient(
+        [
+            _ok_response(200, _BWAPP_FORM, headers={"Set-Cookie": "PHPSESSID=ok1"}),
+            _ok_response(200, "", headers={"Set-Cookie": "PHPSESSID=ok2"}),
+            _ok_response(200, '<html><form><input name="passive_scan" value="1"></form></html>'),
+        ]
+    )
+    headers = await build_session_headers(
+        url="https://app.test",
+        username="u",
+        password="p",
+        use_cache=False,
+        http_client=client,
+    )
+    assert headers == {"Cookie": "PHPSESSID=ok2"}

@@ -8,22 +8,33 @@ analysed as findings. No site-specific constants live here.
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, quote_plus, unquote_plus, urljoin, urlparse
 
 from pentool.utils.html_forms import parse_html_forms
 
 # Hidden field names that commonly carry a per-session/per-request token.
 TOKEN_NAME_RE = re.compile(r"(csrf|token|nonce|authenticity)", re.I)
 
-# Paths that commonly host a login form.
+# Paths that commonly host a login form. Registration paths (/signup) and
+# nested app paths (/auth/app) are deliberately not login pages.
 LOGIN_PATH_RE = re.compile(
-    r"/(?:login|signin|sign-in|signup|sign-up|auth|authenticate)(?:\.\w+)?(?:/|$|\?)",
+    r"/(?:login|signin|sign-in|log-in|authenticate)(?:\.\w+)?/?(?:\?|$)",
+    re.I,
+)
+_REGISTER_PATH_RE = re.compile(
+    r"/(?:signup|sign-up|register|registration)(?:\.\w+)?/?(?:\?|$)",
     re.I,
 )
 
-_PASSWORD_INPUT_RE = re.compile(r"<input\b[^>]*type\s*=\s*['\"]?password\b", re.I)
+_PASSWORD_INPUT_RE = re.compile(r"<input\b[^>]*type\s*=\s*['\"]?password(?:['\"]|(?=[\s/>]))", re.I)
 _PASSWORD_NAME_RE = re.compile(
-    r"<input\b[^>]*name\s*=\s*['\"]?(?:password|pass|pwd|passwd|user_password)['\"]?",
+    r"<input\b[^>]*name\s*=\s*(?:['\"](?:password|pass|pwd|passwd|user_password)['\"]"
+    r"|(?:password|pass|pwd|passwd|user_password)(?=[\s/>]))",
+    re.I,
+)
+_HIDDEN_TOKEN_INPUT_RE = re.compile(
+    r"<input\b(?=[^>]*type\s*=\s*['\"]?hidden(?:['\"]|(?=[\s/>])))"
+    r"(?=[^>]*name\s*=\s*['\"]?([^'\"\s>]+))[^>]*>",
     re.I,
 )
 _TOKEN_ERROR_RE = re.compile(r"(csrf|token|nonce|authenticity)", re.I)
@@ -37,20 +48,59 @@ def _body_text(value: object) -> str:
     return ""
 
 
-def is_login_page(status: int, final_url: str = "", body: object = "") -> bool:
-    """True when a response looks like a login page (password input/form)."""
-    text = _body_text(body)
+def _has_password_field(text: str) -> bool:
     if _PASSWORD_INPUT_RE.search(text) or _PASSWORD_NAME_RE.search(text):
         return True
+    try:
+        forms = parse_html_forms(text, "")
+    except Exception:
+        forms = []
+    for form in forms:
+        for field in getattr(form, "fields", []) or []:
+            if str(getattr(field, "type", "") or "").lower() == "password":
+                return True
+            name = str(getattr(field, "name", "") or "").lower()
+            if name in ("password", "pass", "pwd", "passwd", "user_password"):
+                return True
+    return False
+
+
+def _has_hidden_token_field(text: str) -> bool:
+    for match in _HIDDEN_TOKEN_INPUT_RE.finditer(text):
+        if TOKEN_NAME_RE.search(match.group(1) or ""):
+            return True
+    try:
+        forms = parse_html_forms(text, "")
+    except Exception:
+        forms = []
+    for form in forms:
+        for field in getattr(form, "fields", []) or []:
+            if str(getattr(field, "type", "") or "").lower() != "hidden":
+                continue
+            if TOKEN_NAME_RE.search(str(getattr(field, "name", "") or "")):
+                return True
+    return False
+
+
+def is_login_page(status: int, final_url: str = "", body: object = "") -> bool:
+    """True when a response is a login form/page (SPEC §2.3).
+
+    Requires a password field with an exact name/type boundary AND either a
+    hidden token field or a login-like final URL. Registration pages, nested
+    ``/auth/app`` paths and inputs like ``passive_scan`` are not login pages.
+    """
+    text = _body_text(body)
     try:
         path = urlparse(str(final_url or "")).path or ""
     except ValueError:
         path = ""
-    if path and LOGIN_PATH_RE.search(path):
-        lower = text.lower()
-        if "<form" in lower or not lower.strip():
-            return True
-    return False
+    if path and _REGISTER_PATH_RE.search(path) and not LOGIN_PATH_RE.search(path):
+        return False
+    if not _has_password_field(text):
+        return False
+    if _has_hidden_token_field(text):
+        return True
+    return bool(path and LOGIN_PATH_RE.search(path))
 
 
 def is_form_urlencoded_post(request: object) -> bool:
@@ -85,13 +135,50 @@ def has_token_field(body: object) -> bool:
     return any(TOKEN_NAME_RE.search(name or "") for name, _ in pairs)
 
 
-def _normalize_action(url: str) -> str:
+def _parse_url(url: str):
     try:
-        parsed = urlparse(url or "")
+        return urlparse(url or "")
     except ValueError:
+        return None
+
+
+def _strip_trailing_slash(path: str) -> str:
+    if not path:
+        return "/"
+    if len(path) > 1 and path.endswith("/"):
+        return path.rstrip("/") or "/"
+    return path
+
+
+def _normalize_action(url: str) -> str:
+    """Canonical form action key: lowercase scheme/host, no default port/query/trailing slash."""
+    parsed = _parse_url(url)
+    if parsed is None:
         return (url or "").strip()
-    path = parsed.path or "/"
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}?{parsed.query}"
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    path = _strip_trailing_slash(parsed.path or "/")
+    if not host:
+        return path
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = 443 if scheme == "https" else 80
+    port_part = f":{port}" if port and port != default_port else ""
+    return f"{scheme}://{host}{port_part}{path}"
+
+
+def _action_path(url: str) -> str:
+    parsed = _parse_url(url)
+    if parsed is None:
+        return _strip_trailing_slash((url or "").split("?", 1)[0])
+    return _strip_trailing_slash(parsed.path or "/")
+
+
+def action_key(url: str) -> str:
+    """Cache key for a form action (per host and normalized action path)."""
+    return _normalize_action(url)
 
 
 def extract_hidden_fields(html: str, page_url: str, action_url: str = "") -> dict[str, str]:
@@ -103,12 +190,18 @@ def extract_hidden_fields(html: str, page_url: str, action_url: str = "") -> dic
     if not forms:
         return {}
     hidden: dict[str, str] = {}
-    target = _normalize_action(action_url) if action_url else ""
-    matched = []
+    resolved = []
     for form in forms:
         action = getattr(form, "action", "") or ""
-        if not target or _normalize_action(urljoin(page_url, action)) == target:
-            matched.append(form)
+        resolved.append((form, urljoin(page_url, action)))
+    if not action_url:
+        matched = [form for form, _ in resolved]
+    else:
+        target = _normalize_action(action_url)
+        matched = [form for form, abs_action in resolved if _normalize_action(abs_action) == target]
+        if not matched:
+            target_path = _action_path(action_url)
+            matched = [form for form, abs_action in resolved if _action_path(abs_action) == target_path]
     if not matched:
         return {}
     for form in matched:
@@ -123,30 +216,71 @@ def extract_hidden_fields(html: str, page_url: str, action_url: str = "") -> dic
 
 
 def update_form_body(body: object, hidden_fields: dict[str, str], skip_fields=()) -> tuple[str, bool]:
-    """Replace same-named hidden fields in a form body; return (body, changed)."""
+    """Replace only the values of same-named hidden fields in a form body.
+
+    Other body segments keep their exact original encoding/order. Returns
+    ``(body, changed)``.
+    """
     text = _body_text(body)
     if not text or not hidden_fields:
         return text, False
-    try:
-        pairs = parse_qsl(text, keep_blank_values=True)
-    except Exception:
-        return text, False
-    if not pairs:
-        return text, False
     skip = {str(name).lower() for name in (skip_fields or ())}
     changed = False
-    out: list[tuple[str, str]] = []
-    for name, value in pairs:
-        if name.lower() not in skip and name in hidden_fields:
-            new_value = hidden_fields[name]
-            if new_value != value:
-                changed = True
-            out.append((name, new_value))
-        else:
-            out.append((name, value))
+    out: list[str] = []
+    for segment in text.split("&"):
+        if "=" not in segment:
+            out.append(segment)
+            continue
+        raw_name, raw_value = segment.split("=", 1)
+        try:
+            name = unquote_plus(raw_name)
+        except Exception:
+            name = raw_name
+        if name.lower() in skip or name not in hidden_fields:
+            out.append(segment)
+            continue
+        try:
+            old_value = unquote_plus(raw_value)
+        except Exception:
+            old_value = raw_value
+        new_value = str(hidden_fields[name])
+        if new_value == old_value:
+            out.append(segment)
+            continue
+        out.append(f"{raw_name}={quote_plus(new_value)}")
+        changed = True
     if not changed:
         return text, False
-    return urlencode(out), True
+    return "&".join(out), True
+
+
+def form_refresh_headers(request: object) -> dict[str, str]:
+    """Headers for the refresh GET: keep session headers, drop POST body headers."""
+    headers = dict(getattr(request, "headers", {}) or {})
+    out: dict[str, str] = {}
+    for key, value in headers.items():
+        if str(key).lower() in ("content-type", "content-length"):
+            continue
+        out[key] = value
+    return out
+
+
+def apply_hidden_fields(request: object, hidden_fields: dict[str, str], skip_fields=()) -> tuple[object, bool]:
+    """Return a copy of *request* with hidden fields refreshed, or the original."""
+    body = _body_text(getattr(request, "body", "") or "")
+    new_body, changed = update_form_body(body, hidden_fields, skip_fields)
+    if not changed:
+        return request, False
+    from pentool.utils.parser import ParsedRequest
+
+    refreshed = ParsedRequest(
+        method=getattr(request, "method", "POST"),
+        url=getattr(request, "url", ""),
+        headers=dict(getattr(request, "headers", {}) or {}),
+        body=new_body,
+        skip_extra_headers=bool(getattr(request, "skip_extra_headers", False)),
+    )
+    return refreshed, True
 
 
 def _header_value(response: object, name: str) -> str:
@@ -202,9 +336,15 @@ async def refresh_form_post(http_client, request, *, skip_fields=()) -> tuple[ob
     body = _body_text(getattr(request, "body", "") or "")
     if not has_token_field(body):
         return request, False
-    headers = dict(getattr(request, "headers", {}) or {})
+    headers = form_refresh_headers(request)
+    get_kwargs: dict = {}
+    if getattr(request, "skip_extra_headers", False):
+        get_kwargs["skip_extra_headers"] = True
     try:
-        resp = await http_client.get(request.url, headers=headers)
+        try:
+            resp = await http_client.get(request.url, headers=headers, **get_kwargs)
+        except TypeError:
+            resp = await http_client.get(request.url, headers=headers)
     except Exception:
         return request, False
     if resp is None:
@@ -214,25 +354,16 @@ async def refresh_form_post(http_client, request, *, skip_fields=()) -> tuple[ob
     hidden = extract_hidden_fields(html, page_url, action_url=request.url)
     if not hidden:
         return request, False
-    new_body, changed = update_form_body(body, hidden, skip_fields)
-    if not changed:
-        return request, False
-    from pentool.utils.parser import ParsedRequest
-
-    refreshed = ParsedRequest(
-        method=getattr(request, "method", "POST"),
-        url=request.url,
-        headers=headers,
-        body=new_body,
-        skip_extra_headers=bool(getattr(request, "skip_extra_headers", False)),
-    )
-    return refreshed, True
+    return apply_hidden_fields(request, hidden, skip_fields)
 
 
 __all__ = [
     "LOGIN_PATH_RE",
     "TOKEN_NAME_RE",
+    "action_key",
+    "apply_hidden_fields",
     "extract_hidden_fields",
+    "form_refresh_headers",
     "has_token_field",
     "is_form_urlencoded_post",
     "is_login_page",

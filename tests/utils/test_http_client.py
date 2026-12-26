@@ -168,6 +168,64 @@ async def test_send_skip_extra_headers_omits_auth_headers():
 
 
 @pytest.mark.asyncio
+async def test_send_skip_extra_headers_does_not_attach_jar_cookie():
+    session = _fake_session(_fake_resp())
+    client = HTTPClient()
+    client._session = session
+    client._cookie_jar.update_from_response("http://x/", ["sid=jar-session; path=/"])
+    req = ParsedRequest(method="GET", url="http://x/probe", headers={}, skip_extra_headers=True)
+    await client.send(req)
+    send_headers = session.request.call_args.kwargs["headers"]
+    assert "Cookie" not in send_headers
+
+
+@pytest.mark.asyncio
+async def test_jar_cookie_is_attached_and_explicit_wins():
+    session = _fake_session(_fake_resp())
+    client = HTTPClient()
+    client._session = session
+    client._cookie_jar.update_from_response("http://x/", ["a=jar; path=/", "b=2; path=/"])
+    await client.send(ParsedRequest(method="GET", url="http://x/", headers={"Cookie": "a=explicit"}))
+    assert session.request.call_args.kwargs["headers"]["Cookie"] == "a=explicit; b=2"
+
+
+@pytest.mark.asyncio
+async def test_intermediate_redirect_set_cookie_is_preserved_and_jarred():
+    from multidict import CIMultiDict
+
+    hop = MagicMock()
+    hop.url = "http://x/start"
+    hop.headers = CIMultiDict([("Set-Cookie", "a=1; path=/")])
+    final = _fake_resp(headers=CIMultiDict([("Set-Cookie", "b=2; path=/")]), body=b"done")
+    final.url = "http://x/final"
+    final.history = [hop]
+    session = _fake_session(final)
+    client = HTTPClient()
+    client._session = session
+    parsed = await client.send(ParsedRequest(method="GET", url="http://x/start", headers={}))
+    assert parsed.set_cookies == ["a=1; path=/", "b=2; path=/"]
+    assert client._cookie_jar.cookies_for("http://x/final") == {"a": "1", "b": "2"}
+
+
+@pytest.mark.asyncio
+async def test_reset_cookies_drops_jar():
+    client = HTTPClient()
+    client._cookie_jar.update_from_response("http://x/", ["sid=1; path=/"])
+    assert client.has_cookies("http://x/") is True
+    client.reset_cookies()
+    assert client.has_cookies("http://x/") is False
+    assert client._cookie_jar.cookies_for("http://x/") == {}
+
+
+def test_cookie_jar_invalid_port_does_not_raise():
+    from pentool.utils.http_client import CookieJar
+
+    jar = CookieJar()
+    jar.update_from_response("http://target.test:notaport/login", ["sid=1; path=/"])
+    assert jar.cookies_for("http://target.test:80/app") == {"sid": "1"}
+
+
+@pytest.mark.asyncio
 async def test_send_proxy_url():
     session = _fake_session(_fake_resp())
     client = HTTPClient(proxy_url="http://proxy:8080")

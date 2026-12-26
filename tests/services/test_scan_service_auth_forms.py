@@ -73,6 +73,7 @@ class _FakeHttpClient:
         self.response_urls = response_urls or {}
         self.requests: list[ParsedRequest] = []
         self.closed = 0
+        self.reset_calls = 0
 
     async def send(self, request: ParsedRequest) -> ParsedResponse:
         self.requests.append(request)
@@ -86,6 +87,9 @@ class _FakeHttpClient:
             body=body,
             url=self.response_urls.get(request.url, ""),
         )
+
+    def reset_cookies(self) -> None:
+        self.reset_calls += 1
 
     async def close(self) -> None:
         self.closed += 1
@@ -598,3 +602,33 @@ def test_phase1_kwargs_are_skipped_when_facade_lacks_them() -> None:
     assert "scan_stats_path" not in facade.kwargs
     assert "dedup_tasks" not in facade.kwargs
     assert facade.kwargs["max_requests"] == 200000
+
+
+@pytest.mark.asyncio
+async def test_session_verified_string_false_is_parsed_as_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    service, scanner, _ = _service()
+    scanner.get_scan_stats = AsyncMock(return_value={"session_verified": "false", "stop_reason": "session_expired"})
+    stats = await service._collect_scan_stats(ScanConfig(targets=["https://lab.test/"]))
+    assert stats["session_verified"] == "false"
+    assert service.session_verified is False
+    assert service.stop_reason == "session_expired"
+
+    scanner.get_scan_stats = AsyncMock(return_value={"session_verified": "true", "stop_reason": "done"})
+    await service._collect_scan_stats(ScanConfig(targets=["https://lab.test/"]))
+    assert service.session_verified is True
+
+
+@pytest.mark.asyncio
+async def test_cookie_jar_is_reset_for_every_scan_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_cache(monkeypatch)
+    http = _FakeHttpClient()
+    monkeypatch.setattr("pentool.utils.http_client.get_shared_http_client", MagicMock(return_value=http))
+    service, _scanner, _spider = _service()
+    config = ScanConfig(targets=["https://lab.test/"], reuse_sitemap=False)
+
+    await service.run(config)
+    first = http.reset_calls
+    assert first >= 1, "ScanService did not reset the HTTP client cookie jar before the active scan"
+
+    await service.run(config)
+    assert http.reset_calls > first
