@@ -284,6 +284,8 @@ def test_intercepted_request_state_and_conversion():
         "reason": "OK",
         "headers": {"X": "1"},
         "body": "ok",
+        "set_cookies": [],
+        "_raw_body": None,
     }
 
     restored = InterceptedRequest.from_dict(payload)

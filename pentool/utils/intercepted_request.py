@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -11,6 +12,20 @@ from typing import Literal
 from pentool.utils.parser import ParsedRequest, ParsedResponse
 
 InterceptState = Literal["waiting", "forwarded", "dropped"]
+
+
+def _decode_raw_body(value: object) -> bytes | None:
+    """Decode ``_raw_body`` produced by :meth:`InterceptedRequest.to_dict`."""
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        try:
+            return base64.b64decode(value.encode("ascii"), validate=True)
+        except (ValueError, TypeError):
+            return None
+    return None
 
 
 @dataclass
@@ -80,6 +95,20 @@ class InterceptedRequest:
         ``was_modified`` flag so the edited state survives the daemon IPC boundary.
         """
         resp = self.response
+        resp_dict = None
+        if resp is not None:
+            raw_body = resp._raw_body
+            resp_dict = {
+                "status": resp.status,
+                "reason": resp.reason,
+                "headers": resp.headers,
+                "body": resp.body if isinstance(resp.body, str) else resp.body.decode("utf-8", errors="replace"),
+                "set_cookies": list(resp.set_cookies),
+                # bytes are not JSON-serializable (daemon IPC); base64 keeps them lossless.
+                "_raw_body": base64.b64encode(bytes(raw_body)).decode("ascii")
+                if isinstance(raw_body, (bytes, bytearray))
+                else None,
+            }
         return {
             "id": self.id,
             "method": self.method,
@@ -91,14 +120,7 @@ class InterceptedRequest:
             "was_modified": self._modified_raw is not None,
             "is_https": self.is_https,
             "is_websocket": self.is_websocket,
-            "response": {
-                "status": resp.status,
-                "reason": resp.reason,
-                "headers": resp.headers,
-                "body": resp.body if isinstance(resp.body, str) else resp.body.decode("utf-8", errors="replace"),
-            }
-            if resp
-            else None,
+            "response": resp_dict,
         }
 
     @classmethod
@@ -117,11 +139,20 @@ class InterceptedRequest:
         resp_data = data.get("response")
         response = None
         if resp_data:
+            raw_cookies = resp_data.get("set_cookies")
+            if isinstance(raw_cookies, str):
+                set_cookies = [raw_cookies]
+            elif isinstance(raw_cookies, (list, tuple)):
+                set_cookies = [str(cookie) for cookie in raw_cookies]
+            else:
+                set_cookies = []
             response = ParsedResponse(
                 status=resp_data.get("status", 0),
                 reason=resp_data.get("reason", ""),
                 headers=resp_data.get("headers", {}),
                 body=resp_data.get("body", ""),
+                _raw_body=_decode_raw_body(resp_data.get("_raw_body")),
+                set_cookies=set_cookies,
             )
 
         return cls(

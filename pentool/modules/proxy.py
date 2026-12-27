@@ -652,7 +652,7 @@ class ProxyServer:
             return None
 
     async def _read_http_message(self, reader: asyncio.StreamReader) -> str:
-        """Read an HTTP message (headers + body by Content-Length)."""
+        """Read an HTTP message (headers + body by Content-Length or chunked)."""
         # Read headers line by line until empty line
         header_lines: list[bytes] = []
         while True:
@@ -670,26 +670,104 @@ class ProxyServer:
 
         headers_raw = b"".join(header_lines)
 
-        # Determine Content-Length for body reading
+        # Determine body framing: Transfer-Encoding: chunked wins over Content-Length
         content_length = 0
+        is_chunked = False
         for line in header_lines:
             decoded = line.decode("utf-8", errors="replace").strip()
-            if decoded.lower().startswith("content-length:"):
+            lower = decoded.lower()
+            if lower.startswith("content-length:"):
                 try:
                     content_length = int(decoded.split(":", 1)[1].strip())
                 except ValueError:
                     pass
-                break
+            elif lower.startswith("transfer-encoding:") and "chunked" in lower.split(":", 1)[1]:
+                is_chunked = True
 
         body = b""
-        if content_length > 0:
+        if is_chunked:
+            body = await self._read_chunked_body(reader)
+        elif content_length > 0:
             to_read = min(content_length, _MAX_BODY)
             try:
                 body = await asyncio.wait_for(reader.readexactly(to_read), timeout=_READ_TIMEOUT)
             except (asyncio.TimeoutError, asyncio.IncompleteReadError):
-                pass
+                body = b""
+            else:
+                if content_length > _MAX_BODY:
+                    # Body was truncated at _MAX_BODY — drain the remainder so the
+                    # next request on a keep-alive connection starts clean.
+                    await self._drain(reader, content_length - _MAX_BODY)
 
         return (headers_raw + body).decode("utf-8", errors="replace")
+
+    async def _drain(self, reader: asyncio.StreamReader, length: int) -> None:
+        """Discard exactly *length* bytes from *reader* without buffering them.
+
+        Raises ``asyncio.TimeoutError`` when the peer stalls mid-drain so the
+        caller closes the connection instead of desynchronising the stream.
+        """
+        remaining = length
+
+        async def _discard() -> None:
+            nonlocal remaining
+            while remaining > 0:
+                chunk = await reader.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
+        if remaining > 0:
+            await asyncio.wait_for(_discard(), timeout=_READ_TIMEOUT)
+
+    async def _read_chunked_body(self, reader: asyncio.StreamReader) -> bytes:
+        """Decode a ``Transfer-Encoding: chunked`` body up to ``_MAX_BODY``.
+
+        The chunked stream is always consumed through its terminating zero chunk
+        (and optional trailers); excess data beyond ``_MAX_BODY`` is drained so
+        the next request on the connection is not polluted by chunk bytes.
+        """
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                size_line = await reader.readline()
+            except asyncio.IncompleteReadError:
+                break
+            if not size_line:
+                break
+            size_token = size_line.split(b";", 1)[0].strip()
+            if not size_token:
+                continue
+            try:
+                chunk_size = int(size_token, 16)
+            except ValueError:
+                break
+            if chunk_size == 0:
+                # Consume optional trailer headers up to the terminating empty line.
+                while True:
+                    try:
+                        trailer = await reader.readline()
+                    except asyncio.IncompleteReadError:
+                        break
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            keep = min(chunk_size, max(0, _MAX_BODY - total))
+            if keep > 0:
+                try:
+                    data = await asyncio.wait_for(reader.readexactly(keep), timeout=_READ_TIMEOUT)
+                except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                    break
+                chunks.append(data)
+                total += len(data)
+            if chunk_size > keep:
+                await self._drain(reader, chunk_size - keep)
+            try:
+                await reader.readline()  # trailing CRLF after chunk data
+            except asyncio.IncompleteReadError:
+                break
+        return b"".join(chunks)
 
     def _add_request(self, req: InterceptedRequest) -> None:
         with self._requests_lock:
@@ -745,8 +823,15 @@ class ProxyServer:
     def _response_to_raw(resp: ParsedResponse) -> str:
         """Serialize ParsedResponse to raw HTTP string (for TUI/match-replace)."""
         lines = [f"{resp.http_version} {resp.status} {resp.reason}"]
+        set_cookies = list(resp.set_cookies or [])
         for k, v in resp.headers.items():
+            # ``headers`` is a plain dict and collapses duplicate Set-Cookie
+            # values; emit the full list from ``set_cookies`` instead.
+            if set_cookies and k.lower() == "set-cookie":
+                continue
             lines.append(f"{k}: {v}")
+        for cookie in set_cookies:
+            lines.append(f"Set-Cookie: {cookie}")
         raw = "\r\n".join(lines) + "\r\n\r\n"
         if resp.body:
             raw += resp.body
@@ -765,11 +850,18 @@ class ProxyServer:
 
         # Headers: remove those that became invalid after aiohttp decoding
         skip = {"transfer-encoding", "content-encoding", "content-length"}
+        set_cookies = list(resp.set_cookies or [])
+        if set_cookies:
+            skip.add("set-cookie")
         lines = [f"{resp.http_version} {resp.status} {resp.reason}"]
         for k, v in resp.headers.items():
             if k.lower() in skip:
                 continue
             lines.append(f"{k}: {v}")
+        # Emit every Set-Cookie value as its own header line (dict headers
+        # would collapse them to the last one).
+        for cookie in set_cookies:
+            lines.append(f"Set-Cookie: {cookie}")
         # Set actual Content-Length
         lines.append(f"Content-Length: {len(body_bytes)}")
 
