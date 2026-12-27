@@ -18,10 +18,72 @@ def _login_form(action: str = "/signin", token: str | None = "_csrf") -> str:
     )
 
 
-def test_is_login_page_requires_password_and_token_or_login_path() -> None:
+def test_is_login_page_requires_password_and_login_path_or_action() -> None:
     assert csrf_tokens.is_login_page(200, "http://target.test/signin", _login_form()) is True
-    assert csrf_tokens.is_login_page(200, "http://target.test/app", _login_form("/app")) is True
     assert csrf_tokens.is_login_page(200, "http://target.test/signin", '<input type="password" name="password">') is True
+    # A hidden token alone does not turn a non-login form into a login page.
+    assert csrf_tokens.is_login_page(200, "http://target.test/app", _login_form("/app")) is False
+    # A form posting to a login path is a login form even on an app URL.
+    assert csrf_tokens.is_login_page(200, "http://target.test/app", _login_form("/signin")) is True
+    # A login path with a password form and empty action resolves to the path.
+    login_php = '<form method="post"><input type="password" name="password"></form>'
+    assert csrf_tokens.is_login_page(200, "http://target.test/login.php", login_php) is True
+
+
+def test_is_login_page_rejects_app_page_with_password_and_hidden_token() -> None:
+    # Authenticated app page (e.g. a brute-force form) has username/password and
+    # a hidden CSRF token, but neither its URL nor its form action is a login path.
+    brute = (
+        '<form method="post" action="/vulnerabilities/brute/">'
+        '<input type="text" name="username">'
+        '<input type="password" name="password">'
+        '<input type="hidden" name="_csrf" value="tok-1">'
+        "</form>"
+    )
+    assert csrf_tokens.is_login_page(200, "http://target.test/vulnerabilities/brute/", brute) is False
+
+    profile = (
+        '<form method="post" action="/auth/profile">'
+        '<input type="password" name="password">'
+        '<input type="hidden" name="_csrf" value="tok-2">'
+        "</form>"
+    )
+    assert csrf_tokens.is_login_page(200, "http://target.test/auth/profile", profile) is False
+    # Empty action resolves to the current (non-login) path.
+    empty_action = (
+        "<form method='post'>"
+        "<input type='password' name='password'>"
+        "<input type='hidden' name='_csrf' value='tok-3'>"
+        "</form>"
+    )
+    assert csrf_tokens.is_login_page(200, "http://target.test/auth/profile", empty_action) is False
+
+
+@pytest.mark.asyncio
+async def test_is_login_page_uses_final_url_after_redirect() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pentool.utils.http_client import HTTPClient
+
+    resp = MagicMock()
+    resp.status = 200
+    resp.reason = "OK"
+    resp.charset = "utf-8"
+    resp.headers = {"content-type": "text/html"}
+    resp.read = AsyncMock(return_value=b'<form method="post"><input type="password" name="password"></form>')
+    resp.url = "http://target.test/login"
+    session = MagicMock()
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=resp)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    session.request = MagicMock(return_value=cm)
+    session.closed = False
+    session.close = AsyncMock()
+    client = HTTPClient()
+    client._session = session
+    parsed = await client.send(ParsedRequest(method="GET", url="http://target.test/app", headers={}))
+    assert parsed.url == "http://target.test/login"
+    assert csrf_tokens.is_login_page(parsed.status, parsed.url, parsed.body) is True
 
 
 def test_is_login_page_rejects_path_and_name_false_positives() -> None:

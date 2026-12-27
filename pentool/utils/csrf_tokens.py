@@ -32,11 +32,6 @@ _PASSWORD_NAME_RE = re.compile(
     r"|(?:password|pass|pwd|passwd|user_password)(?=[\s/>]))",
     re.I,
 )
-_HIDDEN_TOKEN_INPUT_RE = re.compile(
-    r"<input\b(?=[^>]*type\s*=\s*['\"]?hidden(?:['\"]|(?=[\s/>])))"
-    r"(?=[^>]*name\s*=\s*['\"]?([^'\"\s>]+))[^>]*>",
-    re.I,
-)
 _TOKEN_ERROR_RE = re.compile(r"(csrf|token|nonce|authenticity)", re.I)
 
 
@@ -65,29 +60,33 @@ def _has_password_field(text: str) -> bool:
     return False
 
 
-def _has_hidden_token_field(text: str) -> bool:
-    for match in _HIDDEN_TOKEN_INPUT_RE.finditer(text):
-        if TOKEN_NAME_RE.search(match.group(1) or ""):
-            return True
+def _form_action_paths(text: str, page_url: str) -> list[str]:
+    """Return path parts of every form action (empty action resolves to page_url)."""
     try:
-        forms = parse_html_forms(text, "")
+        forms = parse_html_forms(text, page_url)
     except Exception:
         forms = []
+    paths: list[str] = []
     for form in forms:
-        for field in getattr(form, "fields", []) or []:
-            if str(getattr(field, "type", "") or "").lower() != "hidden":
-                continue
-            if TOKEN_NAME_RE.search(str(getattr(field, "name", "") or "")):
-                return True
-    return False
+        action = str(getattr(form, "action", "") or "")
+        try:
+            path = urlparse(action).path or ""
+        except ValueError:
+            path = ""
+        if path:
+            paths.append(path)
+    return paths
 
 
 def is_login_page(status: int, final_url: str = "", body: object = "") -> bool:
     """True when a response is a login form/page (SPEC §2.3).
 
-    Requires a password field with an exact name/type boundary AND either a
-    hidden token field or a login-like final URL. Registration pages, nested
-    ``/auth/app`` paths and inputs like ``passive_scan`` are not login pages.
+    Requires a password field with an exact name/type boundary AND either the
+    final URL path or a form action (the current path for an empty action)
+    matching ``LOGIN_PATH_RE``. A hidden CSRF token alone does not make an
+    authenticated app page with a password field a login page. Registration
+    pages, nested ``/auth/app`` paths and inputs like ``passive_scan`` are not
+    login pages.
     """
     text = _body_text(body)
     try:
@@ -98,9 +97,12 @@ def is_login_page(status: int, final_url: str = "", body: object = "") -> bool:
         return False
     if not _has_password_field(text):
         return False
-    if _has_hidden_token_field(text):
+    if path and LOGIN_PATH_RE.search(path):
         return True
-    return bool(path and LOGIN_PATH_RE.search(path))
+    for form_path in _form_action_paths(text, str(final_url or "")):
+        if LOGIN_PATH_RE.search(form_path):
+            return True
+    return False
 
 
 def is_form_urlencoded_post(request: object) -> bool:
