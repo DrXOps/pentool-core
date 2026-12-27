@@ -87,6 +87,88 @@ class TestReadHttpMessageChunked:
         assert await asyncio.wait_for(reader.read(1024), timeout=0.5) == next_req
 
 
+class TestReadHttpMessageChunkedStrict:
+    @pytest.mark.asyncio
+    async def test_chunked_decoded_body_replaces_transfer_encoding_with_content_length(self) -> None:
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n"
+        )
+        message = await _server()._read_http_message(_reader(raw))
+        head, _, body = message.partition("\r\n\r\n")
+        assert body == "hello"
+        assert "transfer-encoding" not in head.lower()
+        assert "content-length: 5" in head.lower()
+
+    @pytest.mark.asyncio
+    async def test_chunk_extensions_are_accepted(self) -> None:
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5;ext=1\r\nhello\r\n0\r\n\r\n"
+        )
+        reader = _reader(raw)
+        message = await _server()._read_http_message(reader)
+        assert message.endswith("\r\n\r\nhello")
+        assert await asyncio.wait_for(reader.read(1024), timeout=0.5) == b""
+
+    @pytest.mark.asyncio
+    async def test_trailers_are_consumed_and_next_request_preserved(self) -> None:
+        next_req = b"GET /next HTTP/1.1\r\nHost: ex\r\n\r\n"
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n0\r\nX-Trailer: v\r\n\r\n"
+        ) + next_req
+        reader = _reader(raw)
+        message = await _server()._read_http_message(reader)
+        assert message.endswith("\r\n\r\nhello")
+        assert await asyncio.wait_for(reader.read(1024), timeout=0.5) == next_req
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size_token", [b"-1", b"zz", b"0x10", b"1g"])
+    async def test_invalid_chunk_size_raises(self, size_token: bytes) -> None:
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            + size_token
+            + b"\r\nhello\r\n0\r\n\r\n"
+        )
+        with pytest.raises(ValueError):
+            await _server()._read_http_message(_reader(raw))
+
+    @pytest.mark.asyncio
+    async def test_eof_mid_chunk_raises(self) -> None:
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhe"
+        )
+        with pytest.raises(ValueError):
+            await _server()._read_http_message(_reader(raw))
+
+    @pytest.mark.asyncio
+    async def test_eof_before_zero_chunk_raises(self) -> None:
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n"
+        )
+        with pytest.raises(ValueError):
+            await _server()._read_http_message(_reader(raw))
+
+    @pytest.mark.asyncio
+    async def test_eof_mid_trailers_raises(self) -> None:
+        raw = (
+            b"POST /u HTTP/1.1\r\nHost: ex\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"0\r\nX-Trailer: v\r\n"
+        )
+        with pytest.raises(ValueError):
+            await _server()._read_http_message(_reader(raw))
+
+
 class TestReadHttpMessageContentLengthOverMax:
     @pytest.mark.asyncio
     async def test_oversized_content_length_is_drained(self, monkeypatch: pytest.MonkeyPatch) -> None:

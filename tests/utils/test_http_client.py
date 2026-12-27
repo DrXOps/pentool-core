@@ -324,6 +324,178 @@ async def test_follow_redirects_false_with_scope_checker_returns_302():
 
 
 @pytest.mark.asyncio
+async def test_scope_checker_blocks_request_when_redirects_disabled():
+    """FX-FIX: follow_redirects=False must still enforce the scope checker fail-closed."""
+    from pentool.utils.http_client import ScopeDeniedError
+
+    session = _MultiRespSession([_resp_with(200, body=b"ok", url="http://evil.test/")])
+    client = HTTPClient(follow_redirects=False, scope_checker=lambda url: False)
+    client._session = session
+
+    with pytest.raises(ScopeDeniedError):
+        await client.send(ParsedRequest(method="GET", url="http://evil.test/", headers={}))
+
+    assert session.requests == []
+
+
+@pytest.mark.asyncio
+async def test_scope_redirect_does_not_leak_jar_cookie_to_other_origin():
+    session = _MultiRespSession(
+        [
+            _resp_with(302, headers={"Location": "http://other.test/next"}, url="http://good.test/start"),
+            _resp_with(200, body=b"ok", url="http://other.test/next"),
+        ]
+    )
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+    client._cookie_jar.update_from_response("http://good.test/", ["sid=good; path=/"])
+
+    await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert session.requests[0][2]["headers"]["Cookie"] == "sid=good"
+    assert "Cookie" not in session.requests[1][2]["headers"]
+
+
+@pytest.mark.asyncio
+async def test_scope_redirect_strips_auth_headers_on_cross_origin():
+    session = _MultiRespSession(
+        [
+            _resp_with(302, headers={"Location": "http://other.test/next"}, url="http://good.test/start"),
+            _resp_with(200, body=b"ok", url="http://other.test/next"),
+        ]
+    )
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+
+    await client.send(
+        ParsedRequest(
+            method="GET",
+            url="http://good.test/start",
+            headers={
+                "Authorization": "Bearer secret",
+                "Proxy-Authorization": "Basic cHJveHk=",
+                "X-Keep": "1",
+            },
+        )
+    )
+
+    first = session.requests[0][2]["headers"]
+    second = session.requests[1][2]["headers"]
+    assert first["Authorization"] == "Bearer secret"
+    assert "Authorization" not in second
+    assert "Proxy-Authorization" not in second
+    assert second.get("X-Keep") == "1"
+
+
+@pytest.mark.asyncio
+async def test_scope_redirect_same_origin_preserves_cookie():
+    session = _MultiRespSession(
+        [
+            _resp_with(302, headers={"Location": "/next"}, url="http://good.test/start"),
+            _resp_with(200, body=b"ok", url="http://good.test/next"),
+        ]
+    )
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+    client._cookie_jar.update_from_response("http://good.test/", ["sid=good; path=/"])
+
+    await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert session.requests[0][2]["headers"]["Cookie"] == "sid=good"
+    assert session.requests[1][2]["headers"]["Cookie"] == "sid=good"
+
+
+@pytest.mark.asyncio
+async def test_scope_redirect_uses_refreshed_jar_cookie_on_next_hop():
+    session = _MultiRespSession(
+        [
+            _resp_with(
+                302,
+                headers={"Location": "/next", "Set-Cookie": "sid=new; path=/"},
+                url="http://good.test/start",
+            ),
+            _resp_with(200, body=b"ok", url="http://good.test/next"),
+        ]
+    )
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+    client._cookie_jar.update_from_response("http://good.test/", ["sid=old; path=/"])
+
+    await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert session.requests[0][2]["headers"]["Cookie"] == "sid=old"
+    assert session.requests[1][2]["headers"]["Cookie"] == "sid=new"
+
+
+@pytest.mark.asyncio
+async def test_scope_redirect_raises_too_many_redirects():
+    import aiohttp
+
+    session = _MultiRespSession([_resp_with(302, headers={"Location": "/loop"}, url="http://good.test/start")])
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+
+    with pytest.raises(aiohttp.TooManyRedirects):
+        await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert len(session.requests) <= HTTPClient._MAX_REDIRECTS + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [301, 302, 303])
+async def test_scope_redirect_method_change_drops_body_headers(status):
+    session = _MultiRespSession(
+        [
+            _resp_with(status, headers={"Location": "/done"}, url="http://good.test/submit"),
+            _resp_with(200, body=b"ok", url="http://good.test/done"),
+        ]
+    )
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+
+    await client.send(
+        ParsedRequest(
+            method="POST",
+            url="http://good.test/submit",
+            headers={"Content-Type": "application/json", "Content-Length": "2"},
+            body="{}",
+        )
+    )
+
+    method, _url, kwargs = session.requests[1]
+    assert method == "GET"
+    assert kwargs["data"] is None
+    assert "Content-Type" not in kwargs["headers"]
+    assert "Content-Length" not in kwargs["headers"]
+
+
+@pytest.mark.asyncio
+async def test_scope_redirect_307_preserves_method_body_and_headers():
+    session = _MultiRespSession(
+        [
+            _resp_with(307, headers={"Location": "/done"}, url="http://good.test/submit"),
+            _resp_with(200, body=b"ok", url="http://good.test/done"),
+        ]
+    )
+    client = HTTPClient(follow_redirects=True, scope_checker=lambda url: True)
+    client._session = session
+
+    await client.send(
+        ParsedRequest(
+            method="POST",
+            url="http://good.test/submit",
+            headers={"Content-Type": "application/json"},
+            body="{}",
+        )
+    )
+
+    method, _url, kwargs = session.requests[1]
+    assert method == "POST"
+    assert kwargs["data"] == b"{}"
+    assert kwargs["headers"].get("Content-Type") == "application/json"
+
+
+@pytest.mark.asyncio
 async def test_send_proxy_url():
     session = _fake_session(_fake_resp())
     client = HTTPClient(proxy_url="http://proxy:8080")

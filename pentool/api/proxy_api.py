@@ -239,8 +239,14 @@ class ProxyAPI(ExportableAPI):
         if self._proxy is None:
             return 0, "Proxy not initialized"
 
-        # Scope
-        self._proxy.scope = data.get("proxy", {}).get("scope", [])
+        # Scope — use set_scope() so daemon-backed ProxyClient pushes the
+        # change over IPC instead of only updating its local mirror.
+        scope = list(data.get("proxy", {}).get("scope", []) or [])
+        set_scope = getattr(self._proxy, "set_scope", None)
+        if callable(set_scope):
+            set_scope(scope)
+        else:
+            self._proxy.scope = scope
 
         # Match/Replace
         mr_data = data.get("proxy", {}).get("match_replace", [])

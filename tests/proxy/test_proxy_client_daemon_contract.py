@@ -129,6 +129,8 @@ class TestProxyApiOverDaemonClient:
 
         assert loaded == 1
         assert msg == ""
+        assert {"cmd": "set_scope", "hosts": ["a.com"]} in commands
+        assert client.scope == ["a.com"]
         assert {"cmd": "set_rules", "rules": [_rule_dict()]} in commands
         replace_cmds = [c for c in commands if c.get("cmd") == "replace_requests"]
         assert len(replace_cmds) == 1

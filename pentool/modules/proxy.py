@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 import threading
 import uuid
@@ -24,6 +25,9 @@ logger = get_logger(__name__)
 # Maximum request/response body size to read (10 MB)
 _MAX_BODY = 10 * 1024 * 1024
 
+# Strict chunk-size token: hex digits only, no sign/prefix/whitespace.
+_CHUNK_SIZE_RE = re.compile(rb"^[0-9a-fA-F]+$")
+
 # Socket read timeout (seconds)
 _READ_TIMEOUT = 30.0
 
@@ -41,6 +45,24 @@ _STOP_TASK_DRAIN = 2.0
 
 
 _WRITER_CLOSE_GRACE = 0.5
+
+
+def _rewrite_decoded_body_headers(header_lines: list[bytes], body_length: int) -> list[bytes]:
+    """Replace chunked framing headers with an exact Content-Length."""
+    out: list[bytes] = []
+    for line in header_lines:
+        lower = line.decode("utf-8", errors="replace").strip().lower()
+        if lower.startswith("transfer-encoding:") or lower.startswith("content-length:"):
+            continue
+        out.append(line)
+    terminator = b"\r\n"
+    if out and out[-1] in (b"\r\n", b"\n", b""):
+        terminator = out.pop()
+    if terminator == b"":
+        terminator = b"\r\n"
+    out.append(f"Content-Length: {body_length}\r\n".encode("ascii"))
+    out.append(terminator)
+    return out
 
 
 # Re-export for backward compatibility
@@ -687,6 +709,12 @@ class ProxyServer:
         body = b""
         if is_chunked:
             body = await self._read_chunked_body(reader)
+            # The body is now decoded/plain. Leaving ``Transfer-Encoding:
+            # chunked`` on the forwarded request would make upstream parse the
+            # plain body as chunk frames (desync), so replace it with an exact
+            # Content-Length for the decoded bytes.
+            header_lines = _rewrite_decoded_body_headers(header_lines, len(body))
+            headers_raw = b"".join(header_lines)
         elif content_length > 0:
             to_read = min(content_length, _MAX_BODY)
             try:
@@ -701,11 +729,13 @@ class ProxyServer:
 
         return (headers_raw + body).decode("utf-8", errors="replace")
 
-    async def _drain(self, reader: asyncio.StreamReader, length: int) -> None:
-        """Discard exactly *length* bytes from *reader* without buffering them.
+    async def _drain(self, reader: asyncio.StreamReader, length: int) -> int:
+        """Discard up to *length* bytes from *reader* without buffering them.
 
-        Raises ``asyncio.TimeoutError`` when the peer stalls mid-drain so the
-        caller closes the connection instead of desynchronising the stream.
+        Returns the number of bytes that could not be drained (0 on success,
+        >0 when the peer closed the stream early). Raises
+        ``asyncio.TimeoutError`` when the peer stalls mid-drain so the caller
+        closes the connection instead of desynchronising the stream.
         """
         remaining = length
 
@@ -719,54 +749,61 @@ class ProxyServer:
 
         if remaining > 0:
             await asyncio.wait_for(_discard(), timeout=_READ_TIMEOUT)
+        return remaining
 
     async def _read_chunked_body(self, reader: asyncio.StreamReader) -> bytes:
         """Decode a ``Transfer-Encoding: chunked`` body up to ``_MAX_BODY``.
 
-        The chunked stream is always consumed through its terminating zero chunk
-        (and optional trailers); excess data beyond ``_MAX_BODY`` is drained so
-        the next request on the connection is not polluted by chunk bytes.
+        Chunk sizes are validated strictly (hex only, optional ``;ext``).
+        The chunked stream is always consumed through its terminating zero
+        chunk (and optional trailers); excess data beyond ``_MAX_BODY`` is
+        drained so the next request on the connection is not polluted by chunk
+        bytes. Malformed sizes or truncated streams raise ``ValueError`` so the
+        caller closes the connection instead of silently desynchronising.
         """
         chunks: list[bytes] = []
         total = 0
         while True:
             try:
                 size_line = await reader.readline()
-            except asyncio.IncompleteReadError:
-                break
+            except asyncio.IncompleteReadError as exc:
+                raise ValueError("unexpected EOF in chunked body") from exc
             if not size_line:
-                break
+                raise ValueError("unexpected EOF in chunked body")
             size_token = size_line.split(b";", 1)[0].strip()
-            if not size_token:
-                continue
-            try:
-                chunk_size = int(size_token, 16)
-            except ValueError:
-                break
+            if not _CHUNK_SIZE_RE.match(size_token):
+                raise ValueError(f"invalid chunk size: {size_token!r}")
+            chunk_size = int(size_token, 16)
             if chunk_size == 0:
                 # Consume optional trailer headers up to the terminating empty line.
                 while True:
                     try:
                         trailer = await reader.readline()
-                    except asyncio.IncompleteReadError:
+                    except asyncio.IncompleteReadError as exc:
+                        raise ValueError("unexpected EOF in chunked trailers") from exc
+                    if trailer in (b"\r\n", b"\n"):
                         break
-                    if not trailer or trailer in (b"\r\n", b"\n"):
-                        break
+                    if not trailer:
+                        raise ValueError("unexpected EOF in chunked trailers")
                 break
             keep = min(chunk_size, max(0, _MAX_BODY - total))
             if keep > 0:
                 try:
                     data = await asyncio.wait_for(reader.readexactly(keep), timeout=_READ_TIMEOUT)
-                except (asyncio.TimeoutError, asyncio.IncompleteReadError):
-                    break
+                except asyncio.IncompleteReadError as exc:
+                    raise ValueError("unexpected EOF in chunked body") from exc
                 chunks.append(data)
                 total += len(data)
             if chunk_size > keep:
-                await self._drain(reader, chunk_size - keep)
+                leftover = await self._drain(reader, chunk_size - keep)
+                if leftover > 0:
+                    raise ValueError("unexpected EOF in chunked body")
             try:
-                await reader.readline()  # trailing CRLF after chunk data
-            except asyncio.IncompleteReadError:
-                break
+                crlf = await reader.readline()
+            except asyncio.IncompleteReadError as exc:
+                raise ValueError("unexpected EOF in chunked body") from exc
+            if crlf not in (b"\r\n", b"\n"):
+                raise ValueError("invalid chunk terminator")
         return b"".join(chunks)
 
     def _add_request(self, req: InterceptedRequest) -> None:

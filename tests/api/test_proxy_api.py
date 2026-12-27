@@ -233,6 +233,7 @@ class TestProxyAPIExportImport:
         loaded, msg = api.import_project_data(data)
         assert loaded == 1
         assert msg == ""
+        mock_proxy_server.set_scope.assert_called_once_with(["a.com"])
         mock_proxy_server.match_replace_rules == []
 
     def test_import_project_data_bad_request(self, mock_proxy_server) -> None:

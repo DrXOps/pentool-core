@@ -285,6 +285,12 @@ class HTTPClient:
         return self._session
 
     async def send(self, request: ParsedRequest) -> ParsedResponse:
+        # Scope is enforced for the requested URL on every send(), including
+        # follow_redirects=False: a scope checker must fail closed before any
+        # request (or session) is issued.
+        if self._scope_checker is not None and not self._scope_checker(request.url):
+            raise ScopeDeniedError(request.url)
+
         session = await self._get_session()
 
         # Strip hop-by-hop headers + replace Accept-Encoding to exclude br
@@ -317,6 +323,11 @@ class HTTPClient:
         if custom_headers:
             send_headers.update(custom_headers)
 
+        # Keep the caller's headers before the session-cookie merge: the manual
+        # redirect loop re-merges the live jar for each hop URL and must not
+        # carry a previously merged Cookie value as an explicit header.
+        pre_jar_headers = dict(send_headers)
+
         # Attach session cookies from the host-scoped jar. Explicit Cookie
         # headers (request/extra/custom) win by name; jar cookies fill the rest.
         # Requests with skip_extra_headers=True are auth-stripped probes (e.g.
@@ -338,7 +349,7 @@ class HTTPClient:
         # checker is supplied (or redirects are disabled), keep the legacy
         # single-request aiohttp path unchanged.
         if self._scope_checker is not None and self._follow_redirects:
-            return await self._send_scope_checked_redirects(session, request, send_headers, body_data)
+            return await self._send_scope_checked_redirects(session, request, pre_jar_headers, body_data)
 
         kwargs: dict = {
             "headers": send_headers,
@@ -411,6 +422,31 @@ class HTTPClient:
 
     _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
     _MAX_REDIRECTS = 10
+    _CROSS_ORIGIN_STRIP_HEADERS = ("cookie", "authorization", "proxy-authorization")
+    _BODY_STRIP_HEADERS = ("content-type", "content-length", "transfer-encoding")
+
+    @staticmethod
+    def _origin(url: str) -> tuple[str, str, int | None]:
+        """Return the (scheme, host, port) origin used for redirect checks."""
+        try:
+            parsed = urlparse(url or "")
+            scheme = (parsed.scheme or "").lower()
+            host = (parsed.hostname or "").lower()
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            if port is None:
+                port = 443 if scheme == "https" else 80
+            return scheme, host, port
+        except ValueError:
+            return "", "", None
+
+    @staticmethod
+    def _drop_headers(headers: dict[str, str], names: tuple[str, ...]) -> dict[str, str]:
+        """Copy *headers* without any header whose name matches *names* case-insensitively."""
+        blocked = {name.lower() for name in names}
+        return {key: value for key, value in headers.items() if str(key).lower() not in blocked}
 
     @staticmethod
     def _header_value(headers: object, name: str) -> str:
@@ -452,19 +488,32 @@ class HTTPClient:
         base_headers: dict[str, str],
         body_data: bytes | None,
     ) -> ParsedResponse:
-        """Follow redirects manually, checking scope for every hop URL first."""
+        """Follow redirects manually, checking scope for every hop URL first.
+
+        ``base_headers`` are the caller's pre-jar headers: on each hop the
+        Cookie header is rebuilt from the live jar for that hop's URL, and
+        credentials are stripped once the redirect chain leaves the original
+        origin (scheme/host/port).
+        """
         method = request.method
         url = request.url
         body = body_data
         all_set_cookies: list[str] = []
         redirects = 0
+        skip_extra = bool(getattr(request, "skip_extra_headers", False))
+        original_origin = self._origin(url)
+        stripped_sensitive = False
+        strip_body_headers = False
         while True:
-            checker = self._scope_checker
-            if checker is not None and not checker(url):
-                raise ScopeDeniedError(url)
+            if self._origin(url) != original_origin:
+                stripped_sensitive = True
 
             hop_headers = dict(base_headers)
-            if not getattr(request, "skip_extra_headers", False):
+            if stripped_sensitive:
+                hop_headers = self._drop_headers(hop_headers, self._CROSS_ORIGIN_STRIP_HEADERS)
+            if strip_body_headers:
+                hop_headers = self._drop_headers(hop_headers, self._BODY_STRIP_HEADERS)
+            if not skip_extra:
                 cookie_key = next((k for k in hop_headers if str(k).lower() == "cookie"), None)
                 explicit_cookie = str(hop_headers.get(cookie_key, "")) if cookie_key else ""
                 merged_cookie = self._cookie_jar.merge_cookie_header(url, explicit_cookie)
@@ -497,14 +546,19 @@ class HTTPClient:
             if location:
                 redirects += 1
                 if redirects > self._MAX_REDIRECTS:
-                    raise RuntimeError(f"too many redirects (>{self._MAX_REDIRECTS})")
+                    raise aiohttp.TooManyRedirects(None, ())
                 next_url = urljoin(final_url or url, location)
                 if status == 303 and method.upper() != "HEAD":
                     method = "GET"
                     body = None
+                    strip_body_headers = True
                 elif status in (301, 302) and method.upper() == "POST":
                     method = "GET"
                     body = None
+                    strip_body_headers = True
+                checker = self._scope_checker
+                if checker is not None and not checker(next_url):
+                    raise ScopeDeniedError(next_url)
                 url = next_url
                 continue
 
