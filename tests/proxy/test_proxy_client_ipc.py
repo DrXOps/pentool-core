@@ -929,9 +929,15 @@ def test_match_replace_rules_getter_and_setter(monkeypatch):
 
     c2 = _with_sock()
     commands = []
-    monkeypatch.setattr(c2, "_command", lambda cmd: commands.append(cmd) or {"ok": True, "rules": [{"m": 1}]})
+    monkeypatch.setattr(
+        c2,
+        "_command",
+        lambda cmd: commands.append(cmd) or {"ok": True, "rules": [{"match": "m", "replace": "r"}]},
+    )
     rules = c2.match_replace_rules
-    assert rules == [{"m": 1}]
+    assert len(rules) == 1
+    assert rules[0].match == "m" and rules[0].replace == "r"
+    assert rules[0].to_dict()["match"] == "m"
     assert commands == [{"cmd": "get_rules"}]
 
     sent = []

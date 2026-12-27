@@ -463,7 +463,24 @@ class ProxyClient:
 
     def get_requests(self, limit: int = 100, method: str | None = None, host: str | None = None) -> list:
         resp = self._command({"cmd": "get_requests", "limit": limit, "method": method, "host": host})
-        return resp.get("requests") or []
+        raw = resp.get("requests") or []
+        # The daemon serializes requests to dicts on the wire; callers (ProxyAPI,
+        # TUI) expect InterceptedRequest objects with .to_dict().
+        try:
+            from pentool.utils.intercepted_request import InterceptedRequest
+        except Exception:  # noqa: BLE001
+            logger.debug("client: cannot import InterceptedRequest", exc_info=True)
+            return []
+        requests = []
+        for item in raw:
+            if isinstance(item, dict):
+                try:
+                    requests.append(InterceptedRequest.from_dict(item))
+                except Exception:  # noqa: BLE001
+                    logger.debug("client: failed to deserialize request", exc_info=True)
+            elif item is not None:
+                requests.append(item)
+        return requests
 
     def find_request(self, req_id: str):
         """Fetch one intercepted request from the daemon by id (full obj)."""
@@ -505,7 +522,23 @@ class ProxyClient:
                 resp = self._command({"cmd": "get_rules"})
                 rules = resp.get("rules")
                 if isinstance(rules, list):
-                    return list(rules)
+                    # The daemon serializes rules to dicts on the wire; callers
+                    # expect MatchReplaceRule objects (.enabled/.target/.to_dict()).
+                    try:
+                        from pentool.modules.match_replace import MatchReplaceRule
+                    except Exception:  # noqa: BLE001
+                        logger.debug("client: cannot import MatchReplaceRule", exc_info=True)
+                        return []
+                    parsed = []
+                    for item in rules:
+                        if isinstance(item, dict):
+                            try:
+                                parsed.append(MatchReplaceRule.from_dict(item))
+                            except Exception:  # noqa: BLE001
+                                logger.debug("client: failed to deserialize rule", exc_info=True)
+                        elif item is not None:
+                            parsed.append(item)
+                    return parsed
             except Exception:  # noqa: BLE001
                 logger.debug("client: get_rules command failed", exc_info=True)
         return []
@@ -535,6 +568,16 @@ class ProxyClient:
 
     def clear_requests(self) -> None:
         self._command_tolerant({"cmd": "clear_requests"})
+
+    def replace_requests(self, requests) -> None:
+        """Replace the daemon's stored HTTP history (project import)."""
+        serialized = []
+        for r in requests or []:
+            if hasattr(r, "to_dict"):
+                serialized.append(r.to_dict())
+            elif isinstance(r, dict):
+                serialized.append(dict(r))
+        self._command_tolerant({"cmd": "replace_requests", "requests": serialized})
 
     # -- transport -----------------------------------------------------------
 

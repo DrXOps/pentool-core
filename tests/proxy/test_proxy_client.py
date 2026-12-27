@@ -117,11 +117,13 @@ class TestReadCommands:
         c._command = lambda cmd: {"ok": True, "status": {"running": True}}
         assert c.get_status() == {"running": True}
 
-    def test_get_requests_serializes(self):
+    def test_get_requests_deserializes(self):
         c = _make_client()
         c._command = lambda cmd: {"ok": True, "requests": [{"id": "x"}]}
         r = c.get_requests(limit=5)
-        assert r == [{"id": "x"}]
+        assert len(r) == 1
+        assert r[0].id == "x"
+        assert r[0].to_dict()["id"] == "x"
 
     def test_forward_sends_id_and_modified(self):
         c = _make_client()
