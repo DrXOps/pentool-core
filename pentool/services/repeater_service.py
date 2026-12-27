@@ -31,6 +31,7 @@ class RepeaterService(BaseService):
         raw_request: str,
         tab_name: str = "Tab",
         follow_redirects: bool = True,
+        scope_checker: Callable[[str], bool] | None = None,
     ) -> tuple[ParsedResponse | None, int, str | None]:
         # Parse request
         try:
@@ -56,9 +57,20 @@ class RepeaterService(BaseService):
                     timeout=cfg.request_timeout,
                     verify_ssl=cfg.verify_ssl,
                 )
-                resp = await self._repeater_api.send(req, tab_name=tab_name, save=False)
+                resp = await self._repeater_api.send(
+                    req,
+                    tab_name=tab_name,
+                    save=False,
+                    follow_redirects=follow_redirects,
+                    scope_checker=scope_checker,
+                )
             else:
-                resp = await self._repeater_api.send(req, tab_name=tab_name)
+                resp = await self._repeater_api.send(
+                    req,
+                    tab_name=tab_name,
+                    follow_redirects=follow_redirects,
+                    scope_checker=scope_checker,
+                )
 
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             logger.info(

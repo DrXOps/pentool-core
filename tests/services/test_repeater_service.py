@@ -92,6 +92,136 @@ class TestRepeaterServiceSendRequest:
         assert elapsed >= 0
 
 
+class TestRepeaterServiceFollowRedirects:
+    """FX-CORE-8 / FX-XREPO-1: follow_redirects and per-hop scope checks."""
+
+    @staticmethod
+    def _fake_response(status, headers=None, body=b"", url=""):
+        resp = MagicMock()
+        resp.status = status
+        resp.reason = "OK" if status == 200 else "Found"
+        resp.charset = "utf-8"
+        resp.headers = headers or {}
+        resp.read = AsyncMock(return_value=body)
+        resp.url = url
+        resp.history = []
+        return resp
+
+    class _RedirectingSession:
+        """Fake aiohttp session enforcing the allow_redirects contract itself."""
+
+        def __init__(self, location, target_url):
+            self.location = location
+            self.target_url = target_url
+            self.requests = []
+            self.closed = False
+
+        def _cm(self, resp):
+            cm = MagicMock()
+            cm.__aenter__ = AsyncMock(return_value=resp)
+            cm.__aexit__ = AsyncMock(return_value=False)
+            return cm
+
+        def request(self, method, url, **kwargs):
+            allow = kwargs.get("allow_redirects", True)
+            self.requests.append((method, url, allow))
+            if len(self.requests) == 1:
+                if allow:
+                    # emulate aiohttp: follow the 302 to the Location target
+                    target = self.location
+                    self.requests.append((method, target, allow))
+                    return self._cm(TestRepeaterServiceFollowRedirects._fake_response(200, body=b"final", url=target))
+                return self._cm(
+                    TestRepeaterServiceFollowRedirects._fake_response(
+                        302, headers={"Location": self.location}, body=b"", url=url
+                    )
+                )
+            return self._cm(TestRepeaterServiceFollowRedirects._fake_response(200, body=b"final", url=self.target_url))
+
+        async def close(self):
+            self.closed = True
+
+    @pytest.mark.asyncio
+    async def test_send_request_forwards_follow_redirects_false_to_api(self, service, repeater_api):
+        from pentool.utils.parser import ParsedResponse
+
+        repeater_api.send.return_value = ParsedResponse(status=302, headers={"Location": "http://example.com/next"})
+        raw = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        await service.send_request(raw, follow_redirects=False)
+        assert repeater_api.send.await_args.kwargs.get("follow_redirects") is False
+
+    @pytest.mark.asyncio
+    async def test_follow_redirects_false_returns_302_without_following(self, monkeypatch):
+        from pentool.api.repeater_api import RepeaterAPI
+        from pentool.services.repeater_service import RepeaterService
+        from pentool.utils.http_client import HTTPClient
+
+        session = self._RedirectingSession("http://example.com/next", "http://example.com/next")
+
+        async def _get_session(_self):
+            return session
+
+        monkeypatch.setattr(HTTPClient, "_get_session", _get_session)
+
+        svc = RepeaterService(repeater_api=RepeaterAPI(db_path=""))
+        raw = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        resp, _, error = await svc.send_request(raw, follow_redirects=False)
+
+        assert error is None
+        assert resp is not None
+        assert resp.status == 302
+        assert len(session.requests) == 1
+        assert [url for _, url, _ in session.requests] == ["http://example.com/"]
+
+    @pytest.mark.asyncio
+    async def test_follow_redirects_true_still_follows(self, monkeypatch):
+        from pentool.api.repeater_api import RepeaterAPI
+        from pentool.services.repeater_service import RepeaterService
+        from pentool.utils.http_client import HTTPClient
+
+        session = self._RedirectingSession("http://example.com/next", "http://example.com/next")
+
+        async def _get_session(_self):
+            return session
+
+        monkeypatch.setattr(HTTPClient, "_get_session", _get_session)
+
+        svc = RepeaterService(repeater_api=RepeaterAPI(db_path=""))
+        raw = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        resp, _, error = await svc.send_request(raw, follow_redirects=True)
+
+        assert error is None
+        assert resp is not None
+        assert resp.status == 200
+        assert [url for _, url, _ in session.requests][-1] == "http://example.com/next"
+
+    @pytest.mark.asyncio
+    async def test_out_of_scope_redirect_hop_is_blocked(self, monkeypatch):
+        from pentool.api.repeater_api import RepeaterAPI
+        from pentool.services.repeater_service import RepeaterService
+        from pentool.utils.http_client import HTTPClient
+
+        session = self._RedirectingSession("http://evil.test/pwn", "http://evil.test/pwn")
+
+        async def _get_session(_self):
+            return session
+
+        monkeypatch.setattr(HTTPClient, "_get_session", _get_session)
+
+        svc = RepeaterService(repeater_api=RepeaterAPI(db_path=""))
+        raw = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        resp, _, error = await svc.send_request(
+            raw,
+            follow_redirects=True,
+            scope_checker=lambda url: "evil.test" not in url,
+        )
+
+        assert resp is None
+        assert error is not None and "scope_denied" in error
+        assert [url for _, url, _ in session.requests] == ["http://example.com/"]
+        assert all("evil.test" not in url for _, url, _ in session.requests)
+
+
 class TestRepeaterServiceClose:
     @pytest.mark.asyncio
     async def test_close_is_idempotent_noop(self, service, service_no_api, repeater_api):

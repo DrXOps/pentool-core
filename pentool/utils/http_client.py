@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import socket
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
@@ -16,6 +16,19 @@ logger = logging.getLogger(__name__)
 
 # Callback type: called after each request
 RequestCallback = Callable[[ParsedRequest, ParsedResponse], None]
+
+
+class ScopeDeniedError(Exception):
+    """Raised when a redirect hop (or request URL) falls outside the scope.
+
+    The message is prefixed with ``scope_denied:`` so callers (e.g. the MCP
+    handler) can surface the host without parsing arbitrary exception text.
+    """
+
+    def __init__(self, url: str, host: str = "") -> None:
+        self.url = url
+        self.host = host or (urlparse(url).hostname or "")
+        super().__init__(f"scope_denied: {self.host or url}")
 
 # ── DNS override ───────────────────────────────────────────────────
 # Module-level mapping: host -> (real_ip, ttl_expires_at).
@@ -218,12 +231,17 @@ class HTTPClient:
         verify_ssl: bool = False,
         on_request_sent: RequestCallback | None = None,
         extra_headers: dict | None = None,
+        scope_checker: Callable[[str], bool] | None = None,
     ) -> None:
         self._proxy_url = proxy_url
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._follow_redirects = follow_redirects
         self._verify_ssl = verify_ssl
         self._on_request_sent = on_request_sent
+        # Optional scope guard: when set and redirects are followed, every
+        # redirect hop is validated BEFORE it is requested (manual hop loop).
+        # None keeps the legacy single-request aiohttp redirect behaviour.
+        self._scope_checker = scope_checker
         # Caller-supplied headers (auth/session and similar). The active project's
         # custom request header is not stored here: it is merged in send(), so a
         # client created before the project switch (or before Save) still sends
@@ -314,6 +332,14 @@ class HTTPClient:
                     send_headers["Cookie"] = merged_cookie
 
         body_data = request.body.encode("utf-8") if request.body else None
+
+        # Scope-guarded redirects: follow hop by hop, validating each URL
+        # against the scope checker BEFORE issuing the next request. When no
+        # checker is supplied (or redirects are disabled), keep the legacy
+        # single-request aiohttp path unchanged.
+        if self._scope_checker is not None and self._follow_redirects:
+            return await self._send_scope_checked_redirects(session, request, send_headers, body_data)
+
         kwargs: dict = {
             "headers": send_headers,
             "allow_redirects": self._follow_redirects,
@@ -381,6 +407,120 @@ class HTTPClient:
         if self._on_request_sent:
             self._on_request_sent(request, parsed_resp)
 
+        return parsed_resp
+
+    _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+    _MAX_REDIRECTS = 10
+
+    @staticmethod
+    def _header_value(headers: object, name: str) -> str:
+        """Case-insensitive header lookup that works for mappings and multidicts."""
+        try:
+            value = headers.get(name)  # type: ignore[attr-defined]
+        except Exception:
+            value = None
+        if value is not None:
+            return str(value)
+        try:
+            items = headers.items()  # type: ignore[attr-defined]
+        except Exception:
+            return ""
+        for key, val in items:
+            if str(key).lower() != name.lower():
+                continue
+            if isinstance(val, (list, tuple)):
+                return str(val[0]) if val else ""
+            return str(val)
+        return ""
+
+    @staticmethod
+    def _response_url(resp: object, fallback: str) -> str:
+        try:
+            raw_url = getattr(resp, "url", None)
+            if isinstance(raw_url, str):
+                return raw_url or fallback
+            if isinstance(getattr(raw_url, "scheme", None), str) and raw_url.scheme:
+                return str(raw_url)
+        except Exception:
+            pass
+        return fallback
+
+    async def _send_scope_checked_redirects(
+        self,
+        session: aiohttp.ClientSession,
+        request: ParsedRequest,
+        base_headers: dict[str, str],
+        body_data: bytes | None,
+    ) -> ParsedResponse:
+        """Follow redirects manually, checking scope for every hop URL first."""
+        method = request.method
+        url = request.url
+        body = body_data
+        all_set_cookies: list[str] = []
+        redirects = 0
+        while True:
+            checker = self._scope_checker
+            if checker is not None and not checker(url):
+                raise ScopeDeniedError(url)
+
+            hop_headers = dict(base_headers)
+            if not getattr(request, "skip_extra_headers", False):
+                cookie_key = next((k for k in hop_headers if str(k).lower() == "cookie"), None)
+                explicit_cookie = str(hop_headers.get(cookie_key, "")) if cookie_key else ""
+                merged_cookie = self._cookie_jar.merge_cookie_header(url, explicit_cookie)
+                if merged_cookie:
+                    if cookie_key:
+                        hop_headers[cookie_key] = merged_cookie
+                    else:
+                        hop_headers["Cookie"] = merged_cookie
+
+            kwargs: dict = {"headers": hop_headers, "allow_redirects": False, "data": body}
+            if self._proxy_url:
+                kwargs["proxy"] = self._proxy_url
+
+            async with session.request(method, url, **kwargs) as resp:
+                resp_body_bytes: bytes = await resp.read()
+                try:
+                    resp_body = resp_body_bytes.decode(resp.charset or "utf-8", errors="replace")
+                except (LookupError, TypeError):
+                    resp_body = resp_body_bytes.decode("utf-8", errors="replace")
+                resp_headers = dict(resp.headers)
+                hop_cookies = _extract_set_cookies(resp.headers)
+                final_url = self._response_url(resp, url)
+                if hop_cookies:
+                    all_set_cookies.extend(hop_cookies)
+                    self._cookie_jar.update_from_response(final_url or url, hop_cookies)
+                status = resp.status
+                reason = resp.reason or ""
+                location = self._header_value(resp.headers, "Location") if status in self._REDIRECT_STATUSES else ""
+
+            if location:
+                redirects += 1
+                if redirects > self._MAX_REDIRECTS:
+                    raise RuntimeError(f"too many redirects (>{self._MAX_REDIRECTS})")
+                next_url = urljoin(final_url or url, location)
+                if status == 303 and method.upper() != "HEAD":
+                    method = "GET"
+                    body = None
+                elif status in (301, 302) and method.upper() == "POST":
+                    method = "GET"
+                    body = None
+                url = next_url
+                continue
+
+            parsed_resp = ParsedResponse(
+                status=status,
+                reason=reason,
+                headers=resp_headers,
+                body=resp_body,
+                _raw_body=resp_body_bytes,
+                set_cookies=all_set_cookies,
+                url=final_url,
+            )
+            break
+
+        if self._on_request_sent:
+            self._on_request_sent(request, parsed_resp)
         return parsed_resp
 
     def has_cookies(self, url: str) -> bool:

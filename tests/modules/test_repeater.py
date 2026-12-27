@@ -193,3 +193,33 @@ class TestRepeaterSend:
 
         history = await repeater.get_history()
         assert len(history) == 0
+
+    @pytest.mark.asyncio
+    async def test_send_passes_follow_redirects_and_scope_checker(self, repeater, monkeypatch) -> None:
+        """FX-CORE-8 / FX-XREPO-1: Repeater forwards both options to HTTPClient."""
+        req = ParsedRequest(method="GET", url="http://example.com/", headers={})
+        mock_response = ParsedResponse(status=200, reason="OK", body="body")
+        captured: dict = {}
+
+        class _FakeClient:
+            _extra_headers: dict = {}
+
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, request):
+                return mock_response
+
+        monkeypatch.setattr("pentool.modules.repeater.HTTPClient", _FakeClient)
+        checker = lambda url: True  # noqa: E731
+        resp = await repeater.send(req, save=False, follow_redirects=False, scope_checker=checker)
+
+        assert resp is mock_response
+        assert captured["follow_redirects"] is False
+        assert captured["scope_checker"] is checker

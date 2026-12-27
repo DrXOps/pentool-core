@@ -225,6 +225,104 @@ def test_cookie_jar_invalid_port_does_not_raise():
     assert jar.cookies_for("http://target.test:80/app") == {"sid": "1"}
 
 
+class _MultiRespSession:
+    """Fake aiohttp session returning canned responses per request."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.requests: list[tuple[str, str, dict]] = []
+        self.closed = False
+
+    def request(self, method, url, **kwargs):
+        self.requests.append((method, url, dict(kwargs)))
+        resp = self._responses[min(len(self.requests) - 1, len(self._responses) - 1)]
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        return cm
+
+    async def close(self):
+        self.closed = True
+
+
+def _resp_with(status, headers=None, body=b"", url=""):
+    resp = _fake_resp(status=status, headers=headers, body=body)
+    resp.url = url
+    resp.history = []
+    return resp
+
+
+@pytest.mark.asyncio
+async def test_scope_checker_blocks_out_of_scope_redirect_hop():
+    """FX-XREPO-1: a 302 Location outside scope is never requested."""
+    from pentool.utils.http_client import ScopeDeniedError
+
+    session = _MultiRespSession(
+        [
+            _resp_with(302, headers={"Location": "http://evil.test/pwn"}, url="http://good.test/start"),
+            _resp_with(200, body=b"pwned", url="http://evil.test/pwn"),
+        ]
+    )
+    checked: list[str] = []
+
+    def checker(url: str) -> bool:
+        checked.append(url)
+        return "evil.test" not in url
+
+    client = HTTPClient(follow_redirects=True, scope_checker=checker)
+    client._session = session
+
+    with pytest.raises(ScopeDeniedError):
+        await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert [url for _, url, _ in session.requests] == ["http://good.test/start"]
+    assert all("evil.test" not in url for _, url, _ in session.requests)
+    assert any("evil.test" in url for url in checked)
+
+
+@pytest.mark.asyncio
+async def test_scope_checker_allows_in_scope_redirect_hop():
+    """FX-XREPO-1: an in-scope redirect is followed hop by hop when enabled."""
+    session = _MultiRespSession(
+        [
+            _resp_with(302, headers={"Location": "http://good.test/next"}, url="http://good.test/start"),
+            _resp_with(200, body=b"done", url="http://good.test/next"),
+        ]
+    )
+    seen: list[str] = []
+
+    def checker(url: str) -> bool:
+        seen.append(url)
+        return url.startswith("http://good.test/")
+
+    client = HTTPClient(follow_redirects=True, scope_checker=checker)
+    client._session = session
+
+    parsed = await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert parsed.status == 200
+    assert parsed.body == "done"
+    assert parsed.url == "http://good.test/next"
+    assert [url for _, url, _ in session.requests] == ["http://good.test/start", "http://good.test/next"]
+    assert "http://good.test/next" in seen
+
+
+@pytest.mark.asyncio
+async def test_follow_redirects_false_with_scope_checker_returns_302():
+    """FX-CORE-8: follow_redirects=False disables redirects regardless of scope."""
+    session = _MultiRespSession(
+        [_resp_with(302, headers={"Location": "http://good.test/next"}, url="http://good.test/start")]
+    )
+    client = HTTPClient(follow_redirects=False, scope_checker=lambda url: True)
+    client._session = session
+
+    parsed = await client.send(ParsedRequest(method="GET", url="http://good.test/start", headers={}))
+
+    assert parsed.status == 302
+    assert len(session.requests) == 1
+    assert session.requests[0][2].get("allow_redirects") is False
+
+
 @pytest.mark.asyncio
 async def test_send_proxy_url():
     session = _fake_session(_fake_resp())

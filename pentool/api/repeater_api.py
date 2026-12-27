@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 from pentool.api.base_api import ExportableAPI
 from pentool.modules.repeater import Repeater, RepeaterEntry
 from pentool.utils.parser import ParsedRequest, ParsedResponse
@@ -30,8 +32,16 @@ class RepeaterAPI(ExportableAPI):
         request: ParsedRequest,
         tab_name: str = "Tab",
         save: bool = True,
+        follow_redirects: bool = True,
+        scope_checker: Callable[[str], bool] | None = None,
     ) -> ParsedResponse:
-        return await self._repeater.send(request, tab_name=tab_name, save=save)
+        return await self._repeater.send(
+            request,
+            tab_name=tab_name,
+            save=save,
+            follow_redirects=follow_redirects,
+            scope_checker=scope_checker,
+        )
 
     async def save_to_history(
         self,

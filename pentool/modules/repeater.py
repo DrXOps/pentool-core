@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from sqlite3 import OperationalError, ProgrammingError
+from typing import Callable
 
 from pentool.core.logging import get_logger
 from pentool.storage.base_sqlite_storage import BaseSqliteStorage
@@ -98,8 +99,15 @@ class Repeater(BaseSqliteStorage):
         request: ParsedRequest,
         tab_name: str = "Tab",
         save: bool = True,
+        follow_redirects: bool = True,
+        scope_checker: Callable[[str], bool] | None = None,
     ) -> ParsedResponse:
-        async with HTTPClient(timeout=self._timeout, verify_ssl=self._verify_ssl) as client:
+        async with HTTPClient(
+            timeout=self._timeout,
+            verify_ssl=self._verify_ssl,
+            follow_redirects=follow_redirects,
+            scope_checker=scope_checker,
+        ) as client:
             logger.info("REPEATER: sending %s %s", request.method, request.url)
             logger.debug("REPEATER: extra_headers=%s", client._extra_headers)
             response = await client.send(request)
