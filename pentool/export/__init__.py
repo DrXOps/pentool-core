@@ -40,6 +40,7 @@ from pentool.export._base import (
     FindingData,
     ReportData,
     redact_oast_token,
+    sanitize_csv_cell,
 )
 
 # ── Concrete exporters (lazy — avoid circular imports) ────────────────────
@@ -64,6 +65,7 @@ __all__ = [
     "FindingData",
     "ReportData",
     "redact_oast_token",
+    "sanitize_csv_cell",
     "SEVERITY_COLOR",
     "SEVERITY_EMOJI",
     "MarkdownExporter",

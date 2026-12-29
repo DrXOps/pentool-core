@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 import io
 
-from pentool.export import BaseExporter, FindingData, ReportData, redact_oast_token
+from pentool.export import BaseExporter, FindingData, ReportData, redact_oast_token, sanitize_csv_cell
 
 
 class BugcrowdExporter(BaseExporter):
@@ -41,19 +41,18 @@ class BugcrowdExporter(BaseExporter):
         )
         for f in report.findings:
             title = redact_oast_token(f.title)
-            writer.writerow(
-                [
-                    title,
-                    redact_oast_token(f.type or f.title),
-                    redact_oast_token(f.url),
-                    f.severity,
-                    redact_oast_token(f.description),
-                    redact_oast_token(f.remediation),
-                    redact_oast_token(f.evidence[:500]) if f.evidence else "",
-                    self._impact(f),
-                    f"https://cwe.mitre.org/data/definitions/{f.cwe}.html" if f.cwe else "",
-                ]
-            )
+            cells = [
+                title,
+                redact_oast_token(f.type or f.title),
+                redact_oast_token(f.url),
+                f.severity,
+                redact_oast_token(f.description),
+                redact_oast_token(f.remediation),
+                redact_oast_token(f.evidence[:500]) if f.evidence else "",
+                self._impact(f),
+                f"https://cwe.mitre.org/data/definitions/{f.cwe}.html" if f.cwe else "",
+            ]
+            writer.writerow([sanitize_csv_cell(cell) for cell in cells])
         return buf.getvalue()
 
     def _impact(self, f: FindingData) -> str:

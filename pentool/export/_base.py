@@ -47,6 +47,18 @@ def redact_oast_token(value: object, token: str | None = None) -> str:
     return _OAST_CAPTURE_PATH_RE.sub(rf"\1{_OAST_REDACTED}", text)
 
 
+#: Leading characters that make Excel/LibreOffice treat a CSV cell as a formula (CWE-1236).
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: object) -> str:
+    """Neutralise spreadsheet formula injection while preserving the original text."""
+    text = "" if value is None else str(value)
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
 @dataclass
 class FindingData:
     """Normalised finding — one discovered vulnerability.
