@@ -913,6 +913,82 @@ class TestCheckAndUpdateProPackage:
         assert result.updated is False
         assert result.warning == ""
 
+    @pytest.mark.asyncio
+    async def test_matching_build_id_version_mismatch_warns_and_refreshes_meta(self, tmp_path):
+        """Same build_id + FREE version bump: surface the version-mismatch warning
+        and refresh free_version in .build_meta.json instead of swallowing it."""
+        pro_dir = tmp_path / "pro"
+        pro_dir.mkdir()
+        (pro_dir / ".build_meta.json").write_text(
+            json.dumps({"build_id": "build-1", "free_version": "0.3.3"}),
+            encoding="utf-8",
+        )
+
+        redownload_called = False
+
+        async def _fake_download(key, machine_id):
+            nonlocal redownload_called
+            redownload_called = True
+            return True
+
+        warning = (
+            "Version mismatch: Pentool 0.4.0 is installed, but the PRO package "
+            "was built for version 0.3.3."
+        )
+        import pentool
+
+        with (
+            patch("pentool.core.license.PRO_PACKAGE_DIR", pro_dir),
+            patch("pentool.core.license._PRO_META_FILE", pro_dir / ".build_meta.json"),
+            patch("pentool.core.license._PRO_BUILD_MARKER", pro_dir / ".build_id"),
+            patch("pentool.core.license.get_license", return_value=self._valid_license_info()),
+            patch("pentool.core.license._fetch_pro_build_id", AsyncMock(return_value="build-1")),
+            patch("pentool.core.license.download_pro_package", _fake_download),
+            patch("pentool.core.license.is_pro_package_compatible", return_value=(True, warning)),
+            patch.object(pentool, "__version__", "0.4.0", create=True),
+        ):
+            result = await check_and_update_pro_package()
+
+        assert redownload_called is False
+        assert result.updated is False
+        assert result.warning == warning
+        assert "Version mismatch" in result.warning
+        meta = _read_pro_meta_from(pro_dir)
+        assert meta["build_id"] == "build-1"
+        assert meta["free_version"] == "0.4.0"
+
+    @pytest.mark.asyncio
+    async def test_different_build_id_triggers_redownload(self, tmp_path):
+        """A remote build_id mismatch keeps the pre-existing redownload behavior."""
+        pro_dir = tmp_path / "pro"
+        pro_dir.mkdir()
+        (pro_dir / ".build_meta.json").write_text(
+            json.dumps({"build_id": "build-1", "free_version": "0.4.0"}),
+            encoding="utf-8",
+        )
+
+        redownload_called = False
+
+        async def _fake_download(key, machine_id):
+            nonlocal redownload_called
+            redownload_called = True
+            return True
+
+        with (
+            patch("pentool.core.license.PRO_PACKAGE_DIR", pro_dir),
+            patch("pentool.core.license._PRO_META_FILE", pro_dir / ".build_meta.json"),
+            patch("pentool.core.license._PRO_BUILD_MARKER", pro_dir / ".build_id"),
+            patch("pentool.core.license.get_license", return_value=self._valid_license_info()),
+            patch("pentool.core.license._fetch_pro_build_id", AsyncMock(return_value="build-2")),
+            patch("pentool.core.license.download_pro_package", _fake_download),
+            patch("pentool.core.license.is_pro_package_compatible", return_value=(True, "")),
+        ):
+            result = await check_and_update_pro_package()
+
+        assert redownload_called is True
+        assert result.updated is True
+        assert result.warning == ""
+
 
 # ── deactivate_license ─────────────────────────────────────────────────────────
 
