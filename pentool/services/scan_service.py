@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse, urlunparse
@@ -105,7 +106,9 @@ class ScanService(BaseService):
         super().__init__(event_bus=event_bus, tui_loop=tui_loop, on_log=on_log)
         self._scanner = scanner_api
         self._spider = spider_api
+        self._stop_lock = threading.Lock()
         self._stop_requested = False
+        self._stop_consumed = False
         self._auth_headers: dict = {}
         self._scope_rules: list[str] = []
         self._scope_skipped = 0
@@ -119,7 +122,9 @@ class ScanService(BaseService):
         self._stop_reason: str | None = None
 
     def request_stop(self) -> None:
-        self._stop_requested = True
+        with self._stop_lock:
+            self._stop_requested = True
+            self._stop_consumed = False
         if self._spider is not None:
             self._spider.stop()
         try:
@@ -130,7 +135,14 @@ class ScanService(BaseService):
     async def run(self, config: ScanConfig) -> list[Finding]:
         if self._scanner is None:
             raise RuntimeError(SCANNER_PRO_REQUIRED_MSG)
-        self._stop_requested = False
+        # A stop already consumed by the previous run must not poison a new,
+        # independent scan. A stop requested since then (e.g. scan_stop racing
+        # with a queued start) is sticky: keep it and stop this run immediately.
+        with self._stop_lock:
+            if self._stop_requested and self._stop_consumed:
+                self._stop_requested = False
+                self._stop_consumed = False
+            stop_before_run = self._stop_requested
         self.scan_stats = {}
         self.last_scan_stats = {}
         self.scan_stats_path = ""
@@ -138,66 +150,76 @@ class ScanService(BaseService):
         self.stop_reason = None
         self._session_verified = None
         self._stop_reason = None
-        from pentool.services.custom_header import load_and_apply
+        try:
+            if stop_before_run:
+                self._log("[yellow]STOP[/yellow] Scan stopped before start.")
+                self._emit(ScanFinished(total_findings=0, stopped_early=True, source="scanner"))
+                return []
+            from pentool.services.custom_header import load_and_apply
 
-        await load_and_apply(config.db_path)
-        from pentool.services.host_limit import load_and_apply as load_host_limit
+            await load_and_apply(config.db_path)
+            from pentool.services.host_limit import load_and_apply as load_host_limit
 
-        await load_host_limit(config.db_path)
-        self._emit(
-            ScanStarted(
-                targets=config.targets,
-                checks=config.check_names or [],
-                source="scanner",
+            await load_host_limit(config.db_path)
+            self._emit(
+                ScanStarted(
+                    targets=config.targets,
+                    checks=config.check_names or [],
+                    source="scanner",
+                )
             )
-        )
 
-        self._auth_headers = {}
-        if config.seed_requests and config.seed_requests[0].headers:
-            self._auth_headers = extract_auth_headers(dict(config.seed_requests[0].headers))
-        self._auth_headers = self._sanitize_auth_headers(self._auth_headers)
+            self._auth_headers = {}
+            if config.seed_requests and config.seed_requests[0].headers:
+                self._auth_headers = extract_auth_headers(dict(config.seed_requests[0].headers))
+            self._auth_headers = self._sanitize_auth_headers(self._auth_headers)
 
-        # Establish the session BEFORE crawl/collection so SpiderAPI and all
-        # active probes reuse the authenticated Cookie/Authorization headers.
-        if config.auto_login and config.login and not self._auth_headers:
-            await self._try_auto_login(config)
+            # Establish the session BEFORE crawl/collection so SpiderAPI and all
+            # active probes reuse the authenticated Cookie/Authorization headers.
+            if config.auto_login and config.login and not self._auth_headers:
+                await self._try_auto_login(config)
 
-        await self._record_sitemap_urls(config, list(config.targets), source="scanner")
-        self._scope_rules = await self._prepare_scope(config)
-        self._scope_skipped = 0
+            await self._record_sitemap_urls(config, list(config.targets), source="scanner")
+            self._scope_rules = await self._prepare_scope(config)
+            self._scope_skipped = 0
 
-        all_scan_targets, all_forms = await self._collect_targets(config)
-        if self._stop_requested:
-            self._log("[yellow]STOP[/yellow] Scan stopped after crawl.")
-            self._emit(ScanFinished(total_findings=0, stopped_early=True, source="scanner"))
-            return []
+            all_scan_targets, all_forms = await self._collect_targets(config)
+            if self._stop_requested:
+                self._log("[yellow]STOP[/yellow] Scan stopped after crawl.")
+                self._emit(ScanFinished(total_findings=0, stopped_early=True, source="scanner"))
+                return []
 
-        all_scan_targets = self._filter_targets(all_scan_targets, explicit_targets=list(config.targets))
-        self._log(
-            f"[cyan]CRAWL[/cyan] Total: [bold]{len(all_scan_targets)}[/bold] URLs + "
-            f"[bold]{len(all_forms)}[/bold] POST forms to test"
-        )
-        if self._auth_headers:
-            self._log(f"[dim]AUTH[/dim] Reusing {len(self._auth_headers)} auth header(s) in active scan")
-
-        self._emit(ScanProgressEvent(done=0, total=len(all_scan_targets), scanning=True, source="scanner"))
-
-        all_findings = await self._run_active_scan(
-            config,
-            all_scan_targets,
-            self._auth_headers,
-            post_forms=all_forms,
-        )
-
-        self._emit(
-            ScanFinished(
-                total_findings=len(all_findings),
-                stopped_early=self._stop_requested,
-                source="scanner",
-                scan_stats=dict(self.scan_stats or {}),
+            all_scan_targets = self._filter_targets(all_scan_targets, explicit_targets=list(config.targets))
+            self._log(
+                f"[cyan]CRAWL[/cyan] Total: [bold]{len(all_scan_targets)}[/bold] URLs + "
+                f"[bold]{len(all_forms)}[/bold] POST forms to test"
             )
-        )
-        return all_findings
+            if self._auth_headers:
+                self._log(f"[dim]AUTH[/dim] Reusing {len(self._auth_headers)} auth header(s) in active scan")
+
+            self._emit(ScanProgressEvent(done=0, total=len(all_scan_targets), scanning=True, source="scanner"))
+
+            all_findings = await self._run_active_scan(
+                config,
+                all_scan_targets,
+                self._auth_headers,
+                post_forms=all_forms,
+            )
+
+            self._emit(
+                ScanFinished(
+                    total_findings=len(all_findings),
+                    stopped_early=self._stop_requested,
+                    source="scanner",
+                    scan_stats=dict(self.scan_stats or {}),
+                )
+            )
+            return all_findings
+        finally:
+            with self._stop_lock:
+                # Keep _stop_requested observable for this finished run, but mark
+                # it consumed so the next independent run starts with a clean flag.
+                self._stop_consumed = self._stop_requested
 
     @staticmethod
     def _dedupe_urls(urls: list[str]) -> list[str]:
@@ -815,8 +837,7 @@ class ScanService(BaseService):
             self._stop_reason = self.stop_reason
         if session_verified is not None or stop_reason is not None:
             self._log(
-                f"[yellow]SESSION[/yellow] session_verified={self.session_verified} "
-                f"stop_reason={self.stop_reason}"
+                f"[yellow]SESSION[/yellow] session_verified={self.session_verified} stop_reason={self.stop_reason}"
             )
             logger.info(
                 "SCAN_SESSION: session_verified=%s stop_reason=%s",

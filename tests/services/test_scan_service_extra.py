@@ -185,6 +185,44 @@ class TestRunFlow:
         assert scanned_urls == ["https://example.com/a", "https://example.com/b"]
 
 
+class TestStickyStop:
+    @pytest.mark.asyncio
+    async def test_request_stop_before_run_stops_without_starting_active_scan(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_http(monkeypatch)
+        service, scanner, spider, events, logs = _service()
+        service.request_stop()
+
+        findings = await service.run(ScanConfig(targets=["https://example.com"], reuse_sitemap=False))
+
+        assert findings == []
+        spider.crawl.assert_not_awaited()
+        scanner.run_active_on_requests.assert_not_awaited()
+        scanner.save_findings.assert_not_awaited()
+        finished = [e for e in events if isinstance(e, ScanFinished)]
+        assert len(finished) == 1
+        assert finished[0].stopped_early is True
+        assert finished[0].total_findings == 0
+        assert any("STOP" in line for line in logs)
+        assert service._stop_requested is True
+
+    @pytest.mark.asyncio
+    async def test_run_after_sticky_stop_starts_a_clean_new_scan(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_http(monkeypatch)
+        service, scanner, _spider, _events, _logs = _service()
+        service.request_stop()
+
+        first = await service.run(ScanConfig(targets=["https://example.com"], reuse_sitemap=False))
+        assert first == []
+        scanner.run_active_on_requests.assert_not_awaited()
+
+        second = await service.run(ScanConfig(targets=["https://example.com"], reuse_sitemap=False))
+        assert second == []
+        scanner.run_active_on_requests.assert_awaited_once()
+        assert service._stop_requested is False
+
+
 class TestCollectTargets:
     @pytest.mark.asyncio
     async def test_stop_flag_breaks_target_loop_before_crawling(self) -> None:
@@ -347,9 +385,7 @@ class TestAutoLogin:
 
 class TestActiveScanCallbacksAndForms:
     @pytest.mark.asyncio
-    async def test_progress_request_callbacks_and_form_handling(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_progress_request_callbacks_and_form_handling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         http = _patch_http(monkeypatch)
         log = MagicMock()
         monkeypatch.setattr(scan_module, "logger", log)
