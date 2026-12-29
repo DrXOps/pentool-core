@@ -52,6 +52,44 @@ class TestSafeExtractTar:
         # nothing escaped
         assert not (tmp_path / "escape.txt").exists()
 
+    def test_sibling_prefix_traversal_refused(self, tmp_path):
+        # "out-evil" shares the "out" string prefix with dest — must still be refused.
+        dest = tmp_path / "out"
+        dest.mkdir()
+        arc = self._make_tar(tmp_path / "x", "../out-evil/evil.txt")
+        with pytest.raises(ValueError):
+            safe_extract_tar(arc, dest)
+        assert not (tmp_path / "out-evil" / "evil.txt").exists()
+
+    def test_symlink_member_refused(self, tmp_path):
+        dest = tmp_path / "out"
+        dest.mkdir()
+        arc = tmp_path / "pkg.tar.gz"
+        with tarfile.open(arc, "w:gz") as tar:
+            info = tarfile.TarInfo("link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = str(tmp_path / "outside.txt")
+            tar.addfile(info)
+        with pytest.raises(ValueError):
+            safe_extract_tar(arc, dest)
+        assert not (dest / "link").exists()
+
+    def test_hardlink_member_refused(self, tmp_path):
+        dest = tmp_path / "out"
+        dest.mkdir()
+        arc = tmp_path / "pkg.tar.gz"
+        with tarfile.open(arc, "w:gz") as tar:
+            target = tarfile.TarInfo("target.txt")
+            target.size = 0
+            tar.addfile(target)
+            info = tarfile.TarInfo("hardlink")
+            info.type = tarfile.LNKTYPE
+            info.linkname = "target.txt"
+            tar.addfile(info)
+        with pytest.raises(ValueError):
+            safe_extract_tar(arc, dest)
+        assert not (dest / "hardlink").exists()
+
 
 class TestCurrentPlatform:
     @pytest.mark.parametrize(

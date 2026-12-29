@@ -41,8 +41,10 @@ def safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     dest_dir = dest_dir.resolve()
     with tarfile.open(archive_path, "r:gz") as tar:
         for member in tar.getmembers():
+            if member.issym() or member.islnk():
+                raise ValueError(f"Unsafe link in PRO package archive: {member.name}")
             member_path = (dest_dir / member.name).resolve()
-            if not str(member_path).startswith(str(dest_dir)):
+            if not member_path.is_relative_to(dest_dir):
                 raise ValueError(f"Unsafe path in PRO package archive: {member.name}")
         tar.extractall(dest_dir)  # noqa: S202 — members already validated above
 

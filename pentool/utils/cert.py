@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import ssl
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.x509 import Certificate
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
@@ -176,7 +177,7 @@ def create_ssl_context_for_domain(
     cert_dir: str | None = None,
 ) -> ssl.SSLContext:
     # ── Level 1: in-memory LRU ────────────────────────────────────────────────
-    cache_key = f"{domain}:{ca_cert_path}"
+    cache_key = f"{domain}:{ca_cert_path}:{_ca_fingerprint(ca_cert_path)}"
     ctx = _ssl_ctx_cache.get(cache_key)
     if ctx is not None:
         return ctx
@@ -191,7 +192,7 @@ def create_ssl_context_for_domain(
     cert_pem, key_pem = generate_domain_cert(domain, ca_cert_path, ca_key_path)
 
     # Save to disk (if cert_dir is set)
-    _save_ctx_to_disk(domain, cert_pem, key_pem, cert_dir)
+    _save_ctx_to_disk(domain, cert_pem, key_pem, cert_dir, ca_cert_path)
 
     ctx = _build_ssl_ctx(cert_pem, key_pem)
     _ssl_ctx_cache.put(cache_key, ctx)
@@ -201,12 +202,51 @@ def create_ssl_context_for_domain(
 # ── Helper functions for disk-cache ──────────────────────────────────────────
 
 
-def _domain_cache_path(domain: str, cert_dir: str) -> Path:
-    """Path to cache file for a domain: {cert_dir}/domains/{sha256(domain)[:16]}.pem"""
-    import hashlib
+def _ca_fingerprint(ca_cert_path: str) -> str:
+    """Short SHA256 fingerprint of the CA certificate file contents."""
+    return hashlib.sha256(Path(ca_cert_path).read_bytes()).hexdigest()[:16]
 
-    key = hashlib.sha256(domain.encode()).hexdigest()[:16]
+
+def _domain_cache_path(domain: str, cert_dir: str, ca_cert_path: str) -> Path:
+    """Path to cache file for a domain under the current CA:
+    {cert_dir}/domains/{sha256(domain:ca_fingerprint)[:16]}.pem
+    """
+    key = hashlib.sha256(f"{domain}:{_ca_fingerprint(ca_cert_path)}".encode()).hexdigest()[:16]
     return Path(cert_dir) / "domains" / f"{key}.pem"
+
+
+def _cert_matches_domain(domain: str, cert: Certificate) -> bool:
+    """True if the certificate CN or SAN matches the requested domain."""
+    cn_values = [attr.value for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    if domain in cn_values:
+        return True
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        return False
+    for name in san:
+        if isinstance(name, x509.DNSName) and name.value == domain:
+            return True
+        if isinstance(name, x509.IPAddress) and str(name.value) == domain:
+            return True
+    return False
+
+
+def _cert_signed_by_ca(cert: Certificate, ca_cert_path: str) -> bool:
+    """True if the certificate issuer and signature match the current CA."""
+    try:
+        ca_cert = x509.load_pem_x509_certificate(Path(ca_cert_path).read_bytes())
+        if cert.issuer != ca_cert.subject:
+            return False
+        ca_cert.public_key().verify(
+            cert.signature,
+            cert.tbs_certificate_bytes,
+            padding.PKCS1v15(),
+            cert.signature_hash_algorithm,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def _load_ctx_from_disk(domain: str, ca_cert_path: str, cert_dir: str | None) -> ssl.SSLContext | None:
@@ -214,12 +254,16 @@ def _load_ctx_from_disk(domain: str, ca_cert_path: str, cert_dir: str | None) ->
 
     Checks:
     - file exists
-    - certificate CN matches the domain
+    - certificate CN/SAN matches the domain
+    - certificate is signed by the current CA
     - certificate does not expire within the next 30 days
     """
     if not cert_dir:
         return None
-    path = _domain_cache_path(domain, cert_dir)
+    try:
+        path = _domain_cache_path(domain, cert_dir, ca_cert_path)
+    except OSError:
+        return None
     if not path.exists():
         return None
     try:
@@ -244,6 +288,11 @@ def _load_ctx_from_disk(domain: str, ca_cert_path: str, cert_dir: str | None) ->
             path.unlink(missing_ok=True)
             return None
 
+        # Check the cached cert belongs to this domain and the current CA
+        if not _cert_matches_domain(domain, cert) or not _cert_signed_by_ca(cert, ca_cert_path):
+            path.unlink(missing_ok=True)
+            return None
+
         return _build_ssl_ctx(cert_pem, key_pem)
     except Exception:
         # The cache is unreadable or corrupt — the certificate is recreated. That is
@@ -258,11 +307,17 @@ def _load_ctx_from_disk(domain: str, ca_cert_path: str, cert_dir: str | None) ->
         return None
 
 
-def _save_ctx_to_disk(domain: str, cert_pem: bytes, key_pem: bytes, cert_dir: str | None) -> None:
+def _save_ctx_to_disk(
+    domain: str,
+    cert_pem: bytes,
+    key_pem: bytes,
+    cert_dir: str | None,
+    ca_cert_path: str,
+) -> None:
     if not cert_dir:
         return
     try:
-        path = _domain_cache_path(domain, cert_dir)
+        path = _domain_cache_path(domain, cert_dir, ca_cert_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(cert_pem + key_pem)
         path.chmod(0o600)
@@ -295,5 +350,5 @@ def _build_ssl_ctx(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:
 
 # ── In-memory LRU cache for SSL contexts (1000 domains) ──────────────────────
 # Shares the generic LRUCache from utils/lru_cache.py (stage 7.4 consolidation);
-# key is the string "{domain}:{ca_cert_path}".
+# key is the string "{domain}:{ca_cert_path}:{ca_fingerprint}".
 _ssl_ctx_cache: LRUCache = LRUCache(max_size=1000)

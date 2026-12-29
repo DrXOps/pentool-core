@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import socket
 import ssl
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +27,37 @@ from pentool.utils.cert import (
     load_or_create_ca,
 )
 from pentool.utils.lru_cache import LRUCache
+
+
+def _tls_server_cert_verifies(server_ctx: ssl.SSLContext, ca_file: str | Path, hostname: str) -> bool:
+    """Run a loopback TLS handshake and verify the server cert against ca_file."""
+    client_ctx = ssl.create_default_context(cafile=str(ca_file))
+    server_sock, client_sock = socket.socketpair()
+    server_sock.settimeout(5)
+    client_sock.settimeout(5)
+
+    def _serve():
+        try:
+            with server_ctx.wrap_socket(server_sock, server_side=True) as tls:
+                try:
+                    tls.recv(1)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        with client_ctx.wrap_socket(client_sock, server_hostname=hostname) as tls:
+            tls.sendall(b"x")
+        return True
+    except ssl.SSLError:
+        return False
+    finally:
+        thread.join(timeout=5)
+        server_sock.close()
+        client_sock.close()
 
 
 class TestRSAKeyGeneration:
@@ -258,28 +291,44 @@ class TestSSLContextBuilding:
 class TestDomainCachePath:
     """Test domain cache path generation."""
 
-    def test_domain_cache_path_format(self, tmp_path):
+    @pytest.fixture
+    def ca_cert_path(self, tmp_path):
+        cert_path, _ = generate_ca_cert(str(tmp_path / "certs"))
+        return cert_path
+
+    def test_domain_cache_path_format(self, tmp_path, ca_cert_path):
         """Cache path uses SHA256 hash prefix."""
         cert_dir = str(tmp_path / "certs")
-        path = _domain_cache_path("example.com", cert_dir)
+        path = _domain_cache_path("example.com", cert_dir, ca_cert_path)
 
         assert path.parent.name == "domains"
         assert path.suffix == ".pem"
         assert len(path.stem) == 16  # first 16 chars of SHA256
 
-    def test_domain_cache_path_deterministic(self, tmp_path):
+    def test_domain_cache_path_deterministic(self, tmp_path, ca_cert_path):
         """Same domain produces same path."""
         cert_dir = str(tmp_path / "certs")
-        path1 = _domain_cache_path("example.com", cert_dir)
-        path2 = _domain_cache_path("example.com", cert_dir)
+        path1 = _domain_cache_path("example.com", cert_dir, ca_cert_path)
+        path2 = _domain_cache_path("example.com", cert_dir, ca_cert_path)
 
         assert path1 == path2
 
-    def test_domain_cache_path_differs(self, tmp_path):
+    def test_domain_cache_path_differs(self, tmp_path, ca_cert_path):
         """Different domains produce different paths."""
         cert_dir = str(tmp_path / "certs")
-        path1 = _domain_cache_path("example.com", cert_dir)
-        path2 = _domain_cache_path("test.com", cert_dir)
+        path1 = _domain_cache_path("example.com", cert_dir, ca_cert_path)
+        path2 = _domain_cache_path("test.com", cert_dir, ca_cert_path)
+
+        assert path1 != path2
+
+    def test_domain_cache_path_differs_for_different_ca(self, tmp_path, ca_cert_path):
+        """Same domain with a different CA uses a different cache path."""
+        other_dir = str(tmp_path / "other-ca")
+        other_ca_path, _ = generate_ca_cert(other_dir)
+        cert_dir = str(tmp_path / "certs")
+
+        path1 = _domain_cache_path("example.com", cert_dir, ca_cert_path)
+        path2 = _domain_cache_path("example.com", cert_dir, other_ca_path)
 
         assert path1 != path2
 
@@ -299,9 +348,9 @@ class TestDiskCache:
         ca_cert_path, ca_key_path, cert_dir = ca_files
         cert_pem, key_pem = generate_domain_cert("example.com", ca_cert_path, ca_key_path)
 
-        _save_ctx_to_disk("example.com", cert_pem, key_pem, cert_dir)
+        _save_ctx_to_disk("example.com", cert_pem, key_pem, cert_dir, ca_cert_path)
 
-        cache_path = _domain_cache_path("example.com", cert_dir)
+        cache_path = _domain_cache_path("example.com", cert_dir, ca_cert_path)
         assert cache_path.exists()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
@@ -310,9 +359,9 @@ class TestDiskCache:
         ca_cert_path, ca_key_path, cert_dir = ca_files
         cert_pem, key_pem = generate_domain_cert("example.com", ca_cert_path, ca_key_path)
 
-        _save_ctx_to_disk("example.com", cert_pem, key_pem, cert_dir)
+        _save_ctx_to_disk("example.com", cert_pem, key_pem, cert_dir, ca_cert_path)
 
-        cache_path = _domain_cache_path("example.com", cert_dir)
+        cache_path = _domain_cache_path("example.com", cert_dir, ca_cert_path)
         stat = cache_path.stat()
         assert oct(stat.st_mode)[-3:] == "600"
 
@@ -321,11 +370,37 @@ class TestDiskCache:
         ca_cert_path, ca_key_path, cert_dir = ca_files
         cert_pem, key_pem = generate_domain_cert("example.com", ca_cert_path, ca_key_path)
 
-        _save_ctx_to_disk("example.com", cert_pem, key_pem, cert_dir)
+        _save_ctx_to_disk("example.com", cert_pem, key_pem, cert_dir, ca_cert_path)
         ctx = _load_ctx_from_disk("example.com", ca_cert_path, cert_dir)
 
         assert ctx is not None
         assert isinstance(ctx, ssl.SSLContext)
+
+    def test_load_ctx_from_disk_rejects_other_domain_cert(self, ca_files):
+        """Cached cert with CN/SAN for another domain is not used and is deleted."""
+        ca_cert_path, ca_key_path, cert_dir = ca_files
+        wrong_cert, wrong_key = generate_domain_cert("other.test", ca_cert_path, ca_key_path)
+
+        _save_ctx_to_disk("example.com", wrong_cert, wrong_key, cert_dir, ca_cert_path)
+        cache_path = _domain_cache_path("example.com", cert_dir, ca_cert_path)
+        assert cache_path.exists()
+
+        assert _load_ctx_from_disk("example.com", ca_cert_path, cert_dir) is None
+        assert not cache_path.exists()
+
+    def test_load_ctx_from_disk_rejects_other_ca_cert(self, ca_files, tmp_path):
+        """Cached cert signed by a different CA is not used and is deleted."""
+        ca_cert_path, ca_key_path, cert_dir = ca_files
+        other_dir = str(tmp_path / "other-ca")
+        other_ca_path, other_ca_key_path = generate_ca_cert(other_dir)
+        wrong_cert, wrong_key = generate_domain_cert("example.com", other_ca_path, other_ca_key_path)
+
+        _save_ctx_to_disk("example.com", wrong_cert, wrong_key, cert_dir, ca_cert_path)
+        cache_path = _domain_cache_path("example.com", cert_dir, ca_cert_path)
+        assert cache_path.exists()
+
+        assert _load_ctx_from_disk("example.com", ca_cert_path, cert_dir) is None
+        assert not cache_path.exists()
 
     def test_load_ctx_from_disk_missing_file(self, ca_files):
         """_load_ctx_from_disk returns None for missing file."""
@@ -348,7 +423,7 @@ class TestDiskCache:
         cert_root = Path(cert_dir)
         before = sorted(p.relative_to(cert_root).as_posix() for p in cert_root.rglob("*"))
 
-        result = _save_ctx_to_disk("example.com", cert_pem, key_pem, None)
+        result = _save_ctx_to_disk("example.com", cert_pem, key_pem, None, ca_cert_path)
 
         after = sorted(p.relative_to(cert_root).as_posix() for p in cert_root.rglob("*"))
         assert result is None
@@ -487,3 +562,35 @@ class TestCreateSSLContextForDomain:
         ctx = create_ssl_context_for_domain("example.com", ca_cert_path, ca_key_path, None)
 
         assert isinstance(ctx, ssl.SSLContext)
+
+    def test_new_ca_replaces_cached_domain_cert(self, tmp_path):
+        """After CA replacement at the same paths, the new context is signed by the new CA."""
+        cert_dir = str(tmp_path / "certs")
+        ca_cert_path, ca_key_path = generate_ca_cert(cert_dir)
+        ca1_copy = tmp_path / "ca1.crt"
+        ca1_copy.write_bytes(Path(ca_cert_path).read_bytes())
+
+        ctx1 = create_ssl_context_for_domain("example.test", ca_cert_path, ca_key_path, cert_dir)
+        assert _tls_server_cert_verifies(ctx1, ca_cert_path, "example.test") is True
+
+        # Replace the CA at the same ca.crt/ca.key paths.
+        Path(ca_cert_path).unlink()
+        Path(ca_key_path).unlink()
+        generate_ca_cert(cert_dir)
+
+        ctx2 = create_ssl_context_for_domain("example.test", ca_cert_path, ca_key_path, cert_dir)
+        assert ctx2 is not ctx1
+        assert _tls_server_cert_verifies(ctx2, ca_cert_path, "example.test") is True
+        assert _tls_server_cert_verifies(ctx2, ca1_copy, "example.test") is False
+
+    def test_wrong_domain_cached_cert_is_regenerated(self, ca_files):
+        """A cached cert for another domain is not served; a fresh one is generated."""
+        from pentool.utils import cert as cert_module
+
+        ca_cert_path, ca_key_path, cert_dir = ca_files
+        wrong_cert, wrong_key = generate_domain_cert("other.test", ca_cert_path, ca_key_path)
+        _save_ctx_to_disk("example.test", wrong_cert, wrong_key, cert_dir, ca_cert_path)
+
+        cert_module._ssl_ctx_cache = cert_module.LRUCache(max_size=1000)
+        ctx = create_ssl_context_for_domain("example.test", ca_cert_path, ca_key_path, cert_dir)
+        assert _tls_server_cert_verifies(ctx, ca_cert_path, "example.test") is True
