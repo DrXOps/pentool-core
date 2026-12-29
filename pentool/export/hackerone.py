@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 
-from pentool.export import BaseExporter, FindingData, ReportData
+from pentool.export import BaseExporter, FindingData, ReportData, redact_oast_token
 
 
 class HackerOneExporter(BaseExporter):
@@ -43,7 +43,7 @@ class HackerOneExporter(BaseExporter):
                 "type": "report",
                 "attributes": {
                     "team_handle": "",  # user must fill in
-                    "title": f"Pentool Scan: {report.target}",
+                    "title": f"Pentool Scan: {redact_oast_token(report.target)}",
                     "vulnerability_information": self._build_summary_md(report),
                     "severity_rating": self._overall_severity(report),
                     "weakness_id": self._pick_cwe(report),
@@ -59,7 +59,7 @@ class HackerOneExporter(BaseExporter):
         return {
             "type": "vulnerability",
             "attributes": {
-                "title": f.title,
+                "title": redact_oast_token(f.title),
                 "severity_rating": f.severity,
                 "vulnerability_information": self._finding_md(f),
                 "weakness_id": f.cwe or None,
@@ -68,34 +68,35 @@ class HackerOneExporter(BaseExporter):
         }
 
     def _finding_md(self, f: FindingData) -> str:
-        lines = [f"## {f.title}", ""]
+        title = redact_oast_token(f.title)
+        lines = [f"## {title}", ""]
         if f.url:
-            lines.append(f"**URL:** `{f.url}`")
+            lines.append(f"**URL:** `{redact_oast_token(f.url)}`")
         if f.parameter:
-            lines.append(f"**Parameter:** `{f.parameter}`")
+            lines.append(f"**Parameter:** `{redact_oast_token(f.parameter)}`")
         if f.payload:
-            lines.append(f"**Payload:** `{f.payload}`")
+            lines.append(f"**Payload:** `{redact_oast_token(f.payload)}`")
         if f.cwe:
             lines.append(f"**CWE:** {f.cwe}")
         lines.append("")
         if f.description:
-            lines.append(f"{f.description}")
+            lines.append(f"{redact_oast_token(f.description)}")
             lines.append("")
         if f.evidence:
             lines.append("**Evidence:**")
             lines.append("```")
-            lines.append(f.evidence[:500])
+            lines.append(redact_oast_token(f.evidence[:500]))
             lines.append("```")
             lines.append("")
         if f.remediation:
-            lines.append(f"**Remediation:** {f.remediation}")
+            lines.append(f"**Remediation:** {redact_oast_token(f.remediation)}")
             lines.append("")
         return "\n".join(lines)
 
     def _build_summary_md(self, report: ReportData) -> str:
         total = sum(report.summary.values())
         lines = [
-            f"# Pentool Scan: {report.target}",
+            f"# Pentool Scan: {redact_oast_token(report.target)}",
             "",
             "## Summary",
             "",

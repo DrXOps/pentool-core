@@ -5,10 +5,46 @@ Separated from __init__.py to avoid circular imports:
   __init__ → markdown → _base (good)
 """
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+
+# Capture path segment: /oast/c/<token>. The token is a secret and must never
+# leak into exported reports; legacy/raw findings may still carry it.
+_OAST_CAPTURE_PATH_RE = re.compile(r"(?i)(/oast/c/)([^/\s?#\"'&<>]+)")
+_OAST_REDACTED = "[redacted]"
+
+# Finding fields that may contain a capture URL/token and must be redacted.
+_OAST_REDACTED_FIELDS = (
+    "title",
+    "url",
+    "parameter",
+    "payload",
+    "evidence",
+    "description",
+    "remediation",
+    "request_raw",
+    "response_raw",
+    "type",
+)
+
+
+def redact_oast_token(value: object, token: str | None = None) -> str:
+    """Return *value* as text with OAST capture tokens redacted.
+
+    The collaborator capture URL embeds a secret token in the path segment
+    ``/oast/c/<token>``.  Exporters must never leak it, so that segment is
+    replaced with ``/oast/c/[redacted]``.  When *token* is given, bare
+    occurrences of that token are redacted as well.
+    """
+    if value is None:
+        return ""
+    text = str(value)
+    if token:
+        text = text.replace(token, _OAST_REDACTED)
+    return _OAST_CAPTURE_PATH_RE.sub(rf"\1{_OAST_REDACTED}", text)
 
 
 @dataclass
@@ -34,6 +70,17 @@ class FindingData:
     response_raw: str = ""
     type: str = ""  # sqli, xss, lfi, …
     timestamp: str = ""
+
+    def __post_init__(self) -> None:
+        self.redact_oast()
+
+    def redact_oast(self) -> "FindingData":
+        """Strip OAST capture tokens from every text field in place."""
+        for name in _OAST_REDACTED_FIELDS:
+            value = getattr(self, name)
+            if isinstance(value, str):
+                setattr(self, name, redact_oast_token(value))
+        return self
 
     @classmethod
     def from_finding(cls, finding: Any) -> "FindingData":

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pentool.export._base import SEVERITY_EMOJI, BaseExporter, ReportData
+from pentool.export._base import SEVERITY_EMOJI, BaseExporter, ReportData, redact_oast_token
 
 
 class MarkdownExporter(BaseExporter):
@@ -28,7 +28,7 @@ class MarkdownExporter(BaseExporter):
     def _write_header(self, lines: list[str], report: ReportData) -> None:
         lines.append("# Pentool Scan Report")
         lines.append("")
-        lines.append(f"**Target:** {report.target}")
+        lines.append(f"**Target:** {redact_oast_token(report.target)}")
         lines.append(f"**Date:** {report.end_time or report.start_time or 'N/A'}")
         if report.tool_version:
             lines.append(f"**Tool:** pentool {report.tool_version}")
@@ -55,14 +55,14 @@ class MarkdownExporter(BaseExporter):
 
         for i, f in enumerate(report.findings, 1):
             emoji = SEVERITY_EMOJI.get(f.severity, "")
-            lines.append(f"### {emoji} [{f.severity.upper()}] {f.title}")
+            lines.append(f"### {emoji} [{f.severity.upper()}] {redact_oast_token(f.title)}")
             lines.append("")
             if f.url:
-                lines.append(f"**URL:** `{f.url}`")
+                lines.append(f"**URL:** `{redact_oast_token(f.url)}`")
             if f.parameter:
-                lines.append(f"**Parameter:** `{f.parameter}`")
+                lines.append(f"**Parameter:** `{redact_oast_token(f.parameter)}`")
             if f.payload:
-                lines.append(f"**Payload:** `{f.payload}`")
+                lines.append(f"**Payload:** `{redact_oast_token(f.payload)}`")
             if f.cwe:
                 lines.append(f"**CWE:** {f.cwe}")
             if f.cvss:
@@ -70,16 +70,16 @@ class MarkdownExporter(BaseExporter):
             lines.append(f"**Confidence:** {f.confidence}")
             lines.append("")
             if f.description:
-                lines.append(f"{f.description}")
+                lines.append(f"{redact_oast_token(f.description)}")
                 lines.append("")
             if f.evidence:
                 lines.append("**Evidence:**")
                 lines.append("```")
-                lines.append(f.evidence[:500])
+                lines.append(redact_oast_token(f.evidence[:500]))
                 lines.append("```")
                 lines.append("")
             if f.remediation:
-                lines.append(f"**Remediation:** {f.remediation}")
+                lines.append(f"**Remediation:** {redact_oast_token(f.remediation)}")
                 lines.append("")
 
     def _write_footer(self, lines: list[str]) -> None:

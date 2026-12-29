@@ -8,7 +8,13 @@ from __future__ import annotations
 
 import html as _html
 
-from pentool.export._base import SEVERITY_COLOR, SEVERITY_EMOJI, BaseExporter, ReportData
+from pentool.export._base import (
+    SEVERITY_COLOR,
+    SEVERITY_EMOJI,
+    BaseExporter,
+    ReportData,
+    redact_oast_token,
+)
 
 
 class HtmlExporter(BaseExporter):
@@ -60,7 +66,7 @@ pre { background: #f1f3f5; padding: .75rem; border-radius: 4px; font-size: .8rem
     def _build_head(self, report: ReportData) -> str:
         return f"""<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pentool Report — {_html.escape(report.target)}</title>
+<title>Pentool Report — {_html.escape(redact_oast_token(report.target))}</title>
 <style>
 {self.CSS}
 </style>"""
@@ -76,7 +82,7 @@ pre { background: #f1f3f5; padding: .75rem; border-radius: 4px; font-size: .8rem
 
     def _write_header(self, lines: list[str], report: ReportData) -> None:
         lines.append("<h1>Pentool Scan Report</h1>")
-        meta = f"<strong>Target:</strong> {_html.escape(report.target)}"
+        meta = f"<strong>Target:</strong> {_html.escape(redact_oast_token(report.target))}"
         if report.end_time or report.start_time:
             meta += f" &middot; {_html.escape(report.end_time or report.start_time)}"
         if report.tool_version:
@@ -103,14 +109,17 @@ pre { background: #f1f3f5; padding: .75rem; border-radius: 4px; font-size: .8rem
             color = SEVERITY_COLOR.get(f.severity.lower(), "#6c757d")
             lines.append(f'<div class="finding" style="border-left: 4px solid {color};">')
             emoji = SEVERITY_EMOJI.get(f.severity, "")
-            lines.append(f"<h3>{emoji} [{f.severity.upper()}] {_html.escape(f.title)}</h3>")
+            lines.append(f"<h3>{emoji} [{f.severity.upper()}] {_html.escape(redact_oast_token(f.title))}</h3>")
             if f.url:
-                lines.append(f'<div class="field"><strong>URL:</strong> {_html.escape(f.url)}</div>')
+                lines.append(f'<div class="field"><strong>URL:</strong> {_html.escape(redact_oast_token(f.url))}</div>')
             if f.parameter:
-                lines.append(f'<div class="field"><strong>Parameter:</strong> {_html.escape(f.parameter)}</div>')
+                lines.append(
+                    f'<div class="field"><strong>Parameter:</strong> {_html.escape(redact_oast_token(f.parameter))}</div>'
+                )
             if f.payload:
                 lines.append(
-                    f'<div class="field"><strong>Payload:</strong> <code>{_html.escape(f.payload)}</code></div>'
+                    f'<div class="field"><strong>Payload:</strong> '
+                    f"<code>{_html.escape(redact_oast_token(f.payload))}</code></div>"
                 )
             if f.cwe:
                 lines.append(f'<div class="field"><strong>CWE:</strong> {f.cwe}</div>')
@@ -118,11 +127,14 @@ pre { background: #f1f3f5; padding: .75rem; border-radius: 4px; font-size: .8rem
                 lines.append(f'<div class="field"><strong>CVSS:</strong> {f.cvss}</div>')
             lines.append(f'<div class="field"><strong>Confidence:</strong> {f.confidence}</div>')
             if f.description:
-                lines.append(f"<p>{_html.escape(f.description)}</p>")
+                lines.append(f"<p>{_html.escape(redact_oast_token(f.description))}</p>")
             if f.evidence:
                 lines.append("<strong>Evidence:</strong><pre>")
-                lines.append(_html.escape(f.evidence[:500]))
+                lines.append(_html.escape(redact_oast_token(f.evidence[:500])))
                 lines.append("</pre>")
             if f.remediation:
-                lines.append(f'<div class="field"><strong>Remediation:</strong> {_html.escape(f.remediation)}</div>')
+                lines.append(
+                    f'<div class="field"><strong>Remediation:</strong> '
+                    f"{_html.escape(redact_oast_token(f.remediation))}</div>"
+                )
             lines.append("</div>")

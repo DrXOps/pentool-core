@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 import io
 
-from pentool.export import BaseExporter, FindingData, ReportData
+from pentool.export import BaseExporter, FindingData, ReportData, redact_oast_token
 
 
 class BugcrowdExporter(BaseExporter):
@@ -40,15 +40,16 @@ class BugcrowdExporter(BaseExporter):
             ]
         )
         for f in report.findings:
+            title = redact_oast_token(f.title)
             writer.writerow(
                 [
-                    f.title,
-                    f.type or f.title,
-                    f.url,
+                    title,
+                    redact_oast_token(f.type or f.title),
+                    redact_oast_token(f.url),
                     f.severity,
-                    f.description,
-                    f.remediation,
-                    f.evidence[:500] if f.evidence else "",
+                    redact_oast_token(f.description),
+                    redact_oast_token(f.remediation),
+                    redact_oast_token(f.evidence[:500]) if f.evidence else "",
                     self._impact(f),
                     f"https://cwe.mitre.org/data/definitions/{f.cwe}.html" if f.cwe else "",
                 ]

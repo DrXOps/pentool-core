@@ -33,7 +33,14 @@ Usage (PRO)::
 
 from __future__ import annotations
 
-from pentool.export._base import SEVERITY_COLOR, SEVERITY_EMOJI, BaseExporter, FindingData, ReportData
+from pentool.export._base import (
+    SEVERITY_COLOR,
+    SEVERITY_EMOJI,
+    BaseExporter,
+    FindingData,
+    ReportData,
+    redact_oast_token,
+)
 
 # ── Concrete exporters (lazy — avoid circular imports) ────────────────────
 
@@ -56,6 +63,7 @@ __all__ = [
     "BaseExporter",
     "FindingData",
     "ReportData",
+    "redact_oast_token",
     "SEVERITY_COLOR",
     "SEVERITY_EMOJI",
     "MarkdownExporter",
