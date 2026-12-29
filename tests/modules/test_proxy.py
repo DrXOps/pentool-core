@@ -458,6 +458,43 @@ class TestProxyRequestHistory:
         assert server._find_request("target") is not None
         assert server._find_request("missing") is None
 
+    def test_eviction_keeps_waiting_in_requests_and_cache(self) -> None:
+        """FX-CORE-5: a waiting request at the head survives eviction and stays cached."""
+        from pentool.modules.proxy import InterceptedRequest, ProxyServer
+
+        server = ProxyServer()
+        r0 = InterceptedRequest(
+            id="r0", method="GET", url="http://h/wait", headers={}, body="", timestamp=datetime.now(timezone.utc)
+        )
+        r0.state = "waiting"
+        server._add_request(r0)
+        for i in range(1000):
+            req = InterceptedRequest(
+                id=f"f{i}",
+                method="GET",
+                url=f"http://h/{i}",
+                headers={},
+                body="",
+                timestamp=datetime.now(timezone.utc),
+            )
+            req.state = "forwarded"
+            server._add_request(req)
+        extra = InterceptedRequest(
+            id="extra", method="GET", url="http://h/extra", headers={}, body="", timestamp=datetime.now(timezone.utc)
+        )
+        extra.state = "forwarded"
+        server._add_request(extra)
+
+        assert r0 in server.requests
+        assert server._find_request("r0") is r0
+        request_ids = {r.id for r in server.requests}
+        assert request_ids == set(server._request_cache)
+        assert len(server.requests) == 1000
+        # The oldest non-waiting requests are the ones evicted from list and cache.
+        assert "f0" not in request_ids
+        assert "f0" not in server._request_cache
+        assert "extra" in request_ids
+
 
 class TestProxyDecisionFlow:
     def test_forward_waiting_request(self) -> None:

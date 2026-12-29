@@ -339,6 +339,39 @@ class TestHandleHttpFlows:
         send.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_handle_http_extracts_full_ipv6_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FX-CORE-11: the IPv6 host is extracted whole, not truncated to '['."""
+        server = _server()
+        captured: list[str] = []
+
+        def fake_is_in_scope(host: str) -> bool:
+            captured.append(host)
+            return True
+
+        monkeypatch.setattr(server, "is_in_scope", fake_is_in_scope)
+        response = ParsedResponse(status=200, reason="OK", headers={}, body="ok")
+        monkeypatch.setattr(server, "_send_request", AsyncMock(return_value=response))
+        bus = _RecordingBus()
+        raw = "GET http://[2001:db8::1]:8080/ HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n"
+        with override_event_bus(bus):
+            result = await server._handle_http(raw, _reader(), _FakeWriter())
+        assert result is response
+        assert captured == ["2001:db8::1"]
+
+    @pytest.mark.asyncio
+    async def test_ipv6_scope_rule_does_not_admit_other_ipv6(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FX-CORE-11: rule '[::1]' must not open arbitrary IPv6 targets in the Proxy."""
+        server = _server()
+        server.enforce_scope = True
+        server.set_scope(["[::1]"])
+        response = ParsedResponse(status=200, reason="OK", headers={}, body="direct")
+        monkeypatch.setattr(server, "_send_request", AsyncMock(return_value=response))
+        raw = "GET http://[2001:db8::2]/ HTTP/1.1\r\nHost: [2001:db8::2]\r\n\r\n"
+        result = await server._handle_http(raw, _reader(), _FakeWriter())
+        assert result is response
+        assert server.requests == []
+
+    @pytest.mark.asyncio
     async def test_forward_direct_returns_none_when_upstream_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = _server()
         server.enforce_scope = True

@@ -19,6 +19,7 @@ from pentool.utils.http_client import HTTPClient
 from pentool.utils.intercepted_request import InterceptedRequest, InterceptState
 from pentool.utils.parser import ParsedRequest, ParsedResponse, parse_http_request, parse_http_response
 from pentool.utils.scope import host_in_scope
+from pentool.utils.urls import host_of
 
 logger = get_logger(__name__)
 
@@ -444,7 +445,7 @@ class ProxyServer:
             logger.debug("Parse error: %s", exc)
             return None
 
-        host = req.host.split(":")[0]
+        host = host_of(req.url) or req.host.split(":")[0]
         logger.debug(
             "PROXY: _handle_http: %s %s (https=%s, intercept=%s, in_scope=%s)",
             req.method,
@@ -814,9 +815,11 @@ class ProxyServer:
                 non_waiting = [r for r in self.requests if r.state != "waiting"]
                 waiting = [r for r in self.requests if r.state == "waiting"]
                 to_evict = len(self.requests) - self._requests_max
-                evicted = self.requests[:to_evict]
-                self.requests = (non_waiting[to_evict:] if len(non_waiting) >= to_evict else []) + waiting
-                # Drop the evicted entries from the cache
+                # Only non-waiting requests can be evicted; waiting requests stay
+                # in the list and in the cache until the user decides on them.
+                evicted = non_waiting[:to_evict]
+                self.requests = non_waiting[len(evicted) :] + waiting
+                # Drop exactly the evicted entries from the cache
                 for r in evicted:
                     self._request_cache.pop(r.id, None)
 

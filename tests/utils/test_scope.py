@@ -49,3 +49,24 @@ class TestHostInScope:
 
     def test_empty_pattern_skipped(self) -> None:
         assert host_in_scope("example.com", ["", "example.com"]) is True
+
+    def test_ipv6_exact_match_with_brackets(self) -> None:
+        assert host_in_scope("[2001:db8::1]", ["[2001:db8::1]"]) is True
+
+    def test_ipv6_distinct_addresses_do_not_match(self) -> None:
+        # FX-CORE-11: splitting on ":" collapsed every bracketed IPv6 host to "[".
+        assert host_in_scope("[2001:db8::2]", ["[2001:db8::1]"]) is False
+
+    def test_ipv6_rule_without_brackets_matches_bracketed_host(self) -> None:
+        assert host_in_scope("[2001:db8::1]", ["2001:db8::1"]) is True
+
+    def test_ipv6_port_stripped_by_default(self) -> None:
+        assert host_in_scope("[2001:db8::1]:8080", ["[2001:db8::1]"]) is True
+        assert host_in_scope("[2001:db8::1]", ["[2001:db8::1]:8080"]) is True
+
+    def test_ipv6_port_significant_when_strip_port_false(self) -> None:
+        assert host_in_scope("[2001:db8::1]:8080", ["[2001:db8::1]"], strip_port=False) is False
+
+    def test_ipv4_port_behavior_unchanged(self) -> None:
+        assert host_in_scope("127.0.0.1:8080", ["127.0.0.1"]) is True
+        assert host_in_scope("127.0.0.2", ["127.0.0.1"]) is False
