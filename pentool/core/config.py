@@ -220,7 +220,20 @@ class Config:
                     setattr(cfg, name, str(value))
         if target.exists():
             with open(target, "r", encoding="utf-8") as f:
-                data: dict[str, Any] = yaml.safe_load(f) or {}
+                loaded = yaml.safe_load(f)
+            if loaded is None:
+                data: dict[str, Any] = {}
+            elif isinstance(loaded, dict):
+                data = loaded
+            else:
+                # A hand-edited config can be a list/scalar; fall back to defaults
+                # instead of crashing with AttributeError on .items().
+                logger.warning(
+                    "Config file %s must contain a YAML mapping at the top level, got %s; using defaults",
+                    target,
+                    type(loaded).__name__,
+                )
+                data = {}
             # Unknown keys (including removed legacy assistant keys) are ignored.
             for key, value in data.items():
                 if hasattr(cfg, key) and not key.startswith("_"):
@@ -248,9 +261,26 @@ class Config:
             cfg.terminal_opacity = 0.9
         else:
             cfg.terminal_opacity = min(1.0, max(0.3, float(_top)))
-        # Remove non-existent paths from recent_projects on load
-        before = len(cfg.recent_projects)
-        cfg.recent_projects = [p for p in cfg.recent_projects if os.path.exists(p)]
+        # Remove non-existent paths from recent_projects on load.
+        # Normalize first: a malformed value (null/scalar/mapping) or non-string
+        # entries must not raise in len()/os.path.exists() or break add_recent_project().
+        raw_recent = cfg.recent_projects
+        if isinstance(raw_recent, (list, tuple)):
+            recent = [p for p in raw_recent if isinstance(p, str)]
+            if len(recent) != len(raw_recent):
+                logger.warning(
+                    "Config: ignoring non-string entries in recent_projects (%s)",
+                    target,
+                )
+        else:
+            logger.warning(
+                "Config: recent_projects in %s must be a list of strings, got %s; using an empty list",
+                target,
+                type(raw_recent).__name__,
+            )
+            recent = []
+        before = len(recent)
+        cfg.recent_projects = [p for p in recent if os.path.exists(p)]
         if len(cfg.recent_projects) != before:
             try:
                 cfg.save()

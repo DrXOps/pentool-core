@@ -459,3 +459,88 @@ class TestConfigLoadExtra:
         set_config(None)  # reset singleton
         cfg = get_config()
         assert cfg is not None
+
+
+class TestConfigMalformedYaml:
+    """FX-CORE-19: non-mapping top-level YAML and null recent_projects must not crash load."""
+
+    @staticmethod
+    def _capture_warnings(monkeypatch) -> list[str]:
+        import pentool.core.config as config_module
+
+        captured: list[str] = []
+
+        def fake_warning(msg, *args, **kwargs):
+            captured.append(msg % args if args else str(msg))
+
+        monkeypatch.setattr(config_module.logger, "warning", fake_warning)
+        return captured
+
+    @pytest.mark.parametrize(
+        ("raw", "is_invalid"),
+        [
+            ("just a string\n", True),
+            ("- one\n- two\n", True),
+            ("42\n", True),
+            ("", False),
+            ("# only a comment\n", False),
+        ],
+    )
+    def test_load_non_mapping_or_empty_uses_defaults(self, tmp_path, monkeypatch, raw, is_invalid) -> None:
+        path = tmp_path / "config.yaml"
+        path.write_text(raw, encoding="utf-8")
+        warnings = self._capture_warnings(monkeypatch)
+
+        cfg = Config.load(path)
+
+        assert cfg.proxy_port == 8080
+        assert cfg.log_level == "INFO"
+        assert cfg.scope == []
+        assert cfg.recent_projects == []
+        if is_invalid:
+            assert warnings, "non-mapping YAML must be reported via logger.warning"
+
+    def test_load_recent_projects_null_becomes_empty_and_append_works(self, tmp_path) -> None:
+        path = tmp_path / "config.yaml"
+        path.write_text("recent_projects: null\nproxy_port: 8099\n", encoding="utf-8")
+
+        cfg = Config.load(path)
+        assert cfg.recent_projects == []
+        assert cfg.proxy_port == 8099
+
+        project = tmp_path / "project.db"
+        cfg.add_recent_project(str(project))
+        assert cfg.recent_projects == [str(project)]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "recent_projects: not-a-list\n",
+            "recent_projects: 123\n",
+            "recent_projects:\n  a: b\n",
+        ],
+    )
+    def test_load_recent_projects_non_list_becomes_empty(self, tmp_path, raw) -> None:
+        path = tmp_path / "config.yaml"
+        path.write_text(raw, encoding="utf-8")
+        assert Config.load(path).recent_projects == []
+
+    def test_load_recent_projects_filters_non_string_entries(self, tmp_path) -> None:
+        import yaml
+
+        existing = tmp_path / "existing.db"
+        existing.write_text("", encoding="utf-8")
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.dump({"recent_projects": [123, None, str(existing)]}), encoding="utf-8")
+        cfg = Config.load(path)
+        assert cfg.recent_projects == [str(existing)]
+
+    def test_load_valid_config_unchanged_without_warning(self, tmp_path, monkeypatch) -> None:
+        path = tmp_path / "config.yaml"
+        path.write_text("proxy_port: 7777\nlog_level: DEBUG\nscope:\n  - example.com\n", encoding="utf-8")
+        warnings = self._capture_warnings(monkeypatch)
+        cfg = Config.load(path)
+        assert cfg.proxy_port == 7777
+        assert cfg.log_level == "DEBUG"
+        assert cfg.scope == ["example.com"]
+        assert warnings == []
