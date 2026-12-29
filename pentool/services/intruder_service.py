@@ -32,6 +32,7 @@ class IntruderService(BaseService):
     ) -> None:
         super().__init__(event_bus=event_bus, tui_loop=tui_loop, on_log=on_log)
         self._api = intruder_api
+        self._stop_requested = False
 
     async def start_attack(
         self,
@@ -54,13 +55,14 @@ class IntruderService(BaseService):
                 except Exception:
                     logger.debug("intruder on_progress callback failed", exc_info=True)
 
+        self._stop_requested = False
         try:
             await self._api.start_attack(config, _on_result, _on_progress)
             results = self._api.get_results()
             self._emit(
                 IntruderFinished(
                     total_results=len(results),
-                    stopped_early=False,
+                    stopped_early=self._stop_requested,
                     source="intruder",
                 )
             )
@@ -77,11 +79,5 @@ class IntruderService(BaseService):
         await self._api.resume()
 
     async def stop(self) -> None:
+        self._stop_requested = True
         await self._api.stop()
-        self._emit(
-            IntruderFinished(
-                total_results=len(self._api.get_results()),
-                stopped_early=True,
-                source="intruder",
-            )
-        )

@@ -1,5 +1,6 @@
 """Tests for IntruderService."""
 
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 
@@ -228,6 +229,94 @@ class TestIntruderServiceEvents:
         assert isinstance(finished, IntruderFinished)
         assert finished.total_results == 2
         assert finished.stopped_early is False
+
+
+class _BlockingIntruderAPI:
+    """Fake IntruderAPI whose attack blocks until stop() is called."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.stop_event = asyncio.Event()
+        self.stop_calls = 0
+
+    async def start_attack(self, config, on_result, on_progress) -> None:
+        self.started.set()
+        await self.stop_event.wait()
+
+    async def stop(self) -> None:
+        self.stop_calls += 1
+        self.stop_event.set()
+
+    def get_results(self):
+        return []
+
+
+class TestIntruderServiceStopEvent:
+    """FX-CORE-14: exactly one terminal IntruderFinished event."""
+
+    @pytest.mark.asyncio
+    async def test_stop_during_attack_emits_single_finished_stopped_early(self, event_bus):
+        from pentool.core.events import IntruderFinished
+
+        api = _BlockingIntruderAPI()
+        service = IntruderService(api, event_bus)
+        finished = []
+        event_bus.subscribe(IntruderFinished, finished.append)
+
+        config = IntruderConfig(
+            template="GET / HTTP/1.1\r\nHost: test.com\r\n\r\n",
+            attack_type=AttackType.SNIPER,
+            payload_sets=[["test"]],
+            threads=1,
+        )
+
+        task = asyncio.create_task(service.start_attack(config, None, None))
+        await api.started.wait()
+        await asyncio.sleep(0.03)
+        await service.stop()
+        await task
+
+        assert api.stop_calls == 1
+        assert len(finished) == 1
+        assert finished[0].stopped_early is True
+
+    @pytest.mark.asyncio
+    async def test_stop_alone_does_not_emit_finished(self, event_bus):
+        from pentool.core.events import IntruderFinished
+
+        api = _BlockingIntruderAPI()
+        service = IntruderService(api, event_bus)
+        finished = []
+        event_bus.subscribe(IntruderFinished, finished.append)
+
+        await service.stop()
+
+        assert api.stop_calls == 1
+        assert finished == []
+
+    @pytest.mark.asyncio
+    async def test_normal_completion_emits_single_finished_not_stopped(self, event_bus):
+        from pentool.core.events import IntruderFinished
+
+        api = Mock(spec=IntruderAPI)
+        api.start_attack = AsyncMock(return_value=None)
+        api.get_results = Mock(return_value=[])
+        api.stop = AsyncMock()
+        service = IntruderService(api, event_bus)
+        finished = []
+        event_bus.subscribe(IntruderFinished, finished.append)
+
+        config = IntruderConfig(
+            template="GET / HTTP/1.1\r\nHost: test.com\r\n\r\n",
+            attack_type=AttackType.SNIPER,
+            payload_sets=[["test"]],
+            threads=1,
+        )
+
+        await service.start_attack(config, None, None)
+
+        assert len(finished) == 1
+        assert finished[0].stopped_early is False
 
 
 class TestIntruderServiceEdgeCases:

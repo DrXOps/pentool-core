@@ -786,7 +786,10 @@ class IntruderAttack:
         from pentool.utils import http_client as _http_client_mod
 
         owns_client = self._http_client is None
-        client = self._http_client or _http_client_mod.HTTPClient(timeout=self._config.timeout)
+        client = self._http_client or _http_client_mod.HTTPClient(
+            timeout=self._config.timeout,
+            follow_redirects=self._config.follow_redirects,
+        )
 
         # Project-wide per-host rate limit (Settings → Network). Applied per request
         # inside the worker pool so it also holds when several attacks/scans run.
@@ -929,7 +932,10 @@ class IntruderAttack:
             else:
                 # Fallback for direct/standalone calls (e.g. tests) that
                 # don't go through run(): open a short-lived client.
-                async with HTTPClient(timeout=self._config.timeout) as tmp_client:
+                async with HTTPClient(
+                    timeout=self._config.timeout,
+                    follow_redirects=self._config.follow_redirects,
+                ) as tmp_client:
                     resp = await tmp_client.send(req)
             status = resp.status
             body = resp.body if isinstance(resp.body, (bytes, str)) else b""
