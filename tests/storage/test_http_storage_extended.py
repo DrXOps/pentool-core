@@ -9,6 +9,7 @@ import pytest
 
 from pentool.collections.filter_predicate import FilterOp, FilterPredicate, FilterSpec
 from pentool.storage.http_storage import HttpStorage
+from pentool.storage.large_body_handler import THRESHOLD, LargeBodyHandler
 from pentool.utils.parser import ParsedRequest, ParsedResponse
 
 
@@ -363,3 +364,94 @@ class TestHttpStorageGetMetadataBatch:
         batch = await storage.get_metadata_batch(order_by="invalid_column", limit=10, offset=0)
 
         assert len(batch) == 1
+
+
+class TestHttpStorageUpdateResponseLargeBody:
+    """FX-CORE-17: update_response must clean up stale large-body files."""
+
+    @pytest.mark.asyncio
+    async def test_replace_large_response_with_small_deletes_old_file(self, storage, tmp_path, monkeypatch):
+        monkeypatch.setattr(LargeBodyHandler, "BASE_DIR", tmp_path / "bodies")
+        req = ParsedRequest(method="GET", url="http://example.com/big", headers={}, body="")
+        resp = ParsedResponse(status=200, reason="OK", headers={}, body="x" * (THRESHOLD + 1))
+        row_id = await storage.add_request(req, resp)
+
+        entry = await storage.get_full_entry(row_id)
+        old_ref = entry["response_body_ref"]
+        assert old_ref is not None
+        old_path = Path(old_ref)
+        assert old_path.exists()
+
+        small = ParsedResponse(status=204, reason="No Content", headers={}, body="small")
+        await storage.update_response(row_id, small)
+
+        entry_after = await storage.get_full_entry(row_id)
+        assert entry_after["response_body_ref"] is None
+        assert entry_after["response_body"] == "small"
+        assert not old_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_replace_large_response_with_large_keeps_file(self, storage, tmp_path, monkeypatch):
+        monkeypatch.setattr(LargeBodyHandler, "BASE_DIR", tmp_path / "bodies")
+        req = ParsedRequest(method="GET", url="http://example.com/big", headers={}, body="")
+        resp = ParsedResponse(status=200, reason="OK", headers={}, body="x" * (THRESHOLD + 1))
+        row_id = await storage.add_request(req, resp)
+
+        old_ref = (await storage.get_full_entry(row_id))["response_body_ref"]
+        assert old_ref is not None
+
+        new_big = "y" * (THRESHOLD + 1)
+        await storage.update_response(
+            row_id,
+            ParsedResponse(status=200, reason="OK", headers={}, body=new_big),
+        )
+
+        entry_after = await storage.get_full_entry(row_id)
+        new_ref = entry_after["response_body_ref"]
+        assert new_ref == old_ref
+        assert Path(new_ref).exists()
+        assert len(entry_after["response_body"]) == len(new_big)
+        assert entry_after["response_body"].startswith("y")
+
+    @pytest.mark.asyncio
+    async def test_update_small_response_without_file_ok(self, storage, tmp_path, monkeypatch):
+        monkeypatch.setattr(LargeBodyHandler, "BASE_DIR", tmp_path / "bodies")
+        req = ParsedRequest(method="GET", url="http://example.com/small", headers={}, body="")
+        row_id = await storage.add_request(
+            req,
+            ParsedResponse(status=200, reason="OK", headers={}, body="one"),
+        )
+
+        await storage.update_response(
+            row_id,
+            ParsedResponse(status=201, reason="Created", headers={}, body="two"),
+        )
+
+        entry_after = await storage.get_full_entry(row_id)
+        assert entry_after["response_body_ref"] is None
+        assert entry_after["response_body"] == "two"
+        assert entry_after["status_code"] == 201
+
+    @pytest.mark.asyncio
+    async def test_update_request_large_to_small_still_deletes_old_file(self, storage, tmp_path, monkeypatch):
+        monkeypatch.setattr(LargeBodyHandler, "BASE_DIR", tmp_path / "bodies")
+        req = ParsedRequest(
+            method="POST",
+            url="http://example.com/big",
+            headers={},
+            body="x" * (THRESHOLD + 1),
+        )
+        row_id = await storage.add_request(req)
+
+        old_ref = (await storage.get_full_entry(row_id))["request_body_ref"]
+        assert old_ref is not None
+        old_path = Path(old_ref)
+        assert old_path.exists()
+
+        small_req = ParsedRequest(method="POST", url="http://example.com/small", headers={}, body="tiny")
+        await storage.update_request(row_id, small_req)
+
+        entry_after = await storage.get_full_entry(row_id)
+        assert entry_after["request_body_ref"] is None
+        assert entry_after["request_body"] == "tiny"
+        assert not old_path.exists()

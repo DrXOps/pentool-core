@@ -312,3 +312,78 @@ class TestGetBatchAlias:
         from pentool.storage.intruder_storage import IntruderStorage as IS
 
         assert IS.get_results is IS.get_batch
+
+
+class TestOrderByWhitelist:
+    """FX-CORE-21: order_by must be validated against the intruder_results whitelist."""
+
+    @pytest.mark.asyncio
+    async def test_get_batch_rejects_order_by_injection(self, repo):
+        for i in range(3):
+            await repo.save_result(_make_result(attack_id="atk-1", request_number=i + 1))
+
+        results = await repo.get_batch(limit=10, order_by="id; DROP TABLE intruder_results", desc=False)
+
+        assert [r.request_number for r in results] == [1, 2, 3]
+        # The table still exists after the attempted injection.
+        assert len(await repo.get_batch(limit=10)) == 3
+
+    @pytest.mark.asyncio
+    async def test_get_batch_invalid_order_by_falls_back_to_id(self, repo):
+        for request_number in (3, 1, 2):
+            await repo.save_result(_make_result(attack_id="atk-1", request_number=request_number))
+
+        results = await repo.get_batch(
+            limit=10,
+            order_by="request_number) --",
+            desc=False,
+        )
+
+        # Invalid order_by is replaced with "id" (ASC here), not the caller's string.
+        assert [r.request_number for r in results] == [3, 1, 2]
+
+    @pytest.mark.asyncio
+    async def test_get_batch_valid_order_by_timestamp(self, repo):
+        from datetime import timedelta
+
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for i, offset in enumerate((1, 3, 2)):
+            result = _make_result(attack_id="atk-1", request_number=i + 1)
+            result.timestamp = base + timedelta(seconds=offset)
+            await repo.save_result(result)
+
+        desc = await repo.get_batch(limit=10, order_by="timestamp", desc=True)
+        asc = await repo.get_batch(limit=10, order_by="timestamp", desc=False)
+
+        assert [r.request_number for r in desc] == [2, 3, 1]
+        assert [r.request_number for r in asc] == [1, 3, 2]
+
+    @pytest.mark.asyncio
+    async def test_count_results_accepts_and_sanitizes_order_by(self, repo):
+        for i in range(2):
+            await repo.save_result(_make_result(attack_id="atk-1", request_number=i + 1))
+
+        assert await repo.count_results(order_by="id; DROP TABLE intruder_results") == 2
+        assert await repo.count_results(order_by="timestamp", desc=False) == 2
+        assert await repo.count_results() == 2
+
+    @pytest.mark.asyncio
+    async def test_order_by_user_input_never_reaches_sql(self, repo):
+        await repo.save_result(_make_result(attack_id="atk-1"))
+        captured: list[str] = []
+        orig_execute = repo._db.execute
+
+        async def record(sql, *args, **kwargs):
+            captured.append(sql)
+            return await orig_execute(sql, *args, **kwargs)
+
+        repo._db.execute = record
+        try:
+            await repo.get_batch(limit=10, order_by="id; DROP TABLE intruder_results")
+            await repo.count_results(order_by="id; DROP TABLE intruder_results")
+        finally:
+            repo._db.execute = orig_execute
+
+        assert captured
+        assert all("DROP TABLE" not in sql for sql in captured)
+        assert all("intruder_results" in sql for sql in captured)

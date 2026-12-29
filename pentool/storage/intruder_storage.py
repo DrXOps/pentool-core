@@ -47,6 +47,39 @@ from pentool.collections.filter_predicate import FilterSpec
 from pentool.storage.base_sqlite_storage import BaseSqliteStorage
 from pentool.storage.intruder_models import IntruderResult
 
+# Whitelist of columns allowed in ORDER BY of `intruder_results` queries.
+# `order_by` is caller-controlled (IntruderAPI.get_results_from_db, TUI),
+# so only these literal identifiers may ever be interpolated into SQL.
+_ORDER_BY_COLUMNS = frozenset(
+    {
+        "id",
+        "project_id",
+        "attack_id",
+        "request_number",
+        "payload_values",
+        "request_raw",
+        "response_raw",
+        "response_status",
+        "response_length",
+        "response_time_ms",
+        "error",
+        "timestamp",
+        "tab_uid",
+    }
+)
+
+
+def _safe_order_by(order_by: str | None) -> str | None:
+    """Normalize an ORDER BY column against the table whitelist.
+
+    Anything outside the whitelist falls back to "id" (mirrors
+    HttpStorage.get_metadata_batch); None is passed through so callers keep
+    their existing default ordering.
+    """
+    if order_by is None:
+        return None
+    return order_by if order_by in _ORDER_BY_COLUMNS else "id"
+
 
 def row_to_result_fields(
     row: Sequence[Any],
@@ -286,8 +319,9 @@ class IntruderStorage(BaseSqliteStorage):
 
         order = "ORDER BY request_number" if attack_id else "ORDER BY timestamp DESC"
         if order_by:
+            safe_order_by = _safe_order_by(order_by)
             direction = "DESC" if desc else "ASC"
-            order = f"ORDER BY {order_by} {direction}"
+            order = f"ORDER BY {safe_order_by} {direction}"
         sql = f"""SELECT id, attack_id, request_number, payload_values, request_raw,
                          response_raw, response_status, response_length, response_time_ms, error, timestamp
                   FROM intruder_results {where} {order} LIMIT ?"""
@@ -321,10 +355,20 @@ class IntruderStorage(BaseSqliteStorage):
         attack_id: str | None = None,
         tab_uid: str = "",
         filters: FilterSpec | None = None,
+        order_by: str | None = None,
+        desc: bool = True,
     ) -> int:
-        """Count results matching filters (for pagination / 'N of M')."""
+        """Count results matching filters (for pagination / 'N of M').
+
+        `order_by`/`desc` are accepted for API symmetry with `get_batch` and
+        validated against the same whitelist; COUNT(*) has no ordering, so
+        they do not change the query.
+        """
         if not await self.ensure_open():
             return 0
+
+        # Validate so an unsanitized value can never reach SQL here.
+        _safe_order_by(order_by)
 
         db = self._db
         base_where = ""

@@ -230,6 +230,17 @@ class HttpStorage(BaseSqliteStorage):
 
     async def update_response(self, row_id: int, resp: Any) -> None:
         assert self._db
+        async with self._db.execute(
+            "SELECT response_body_ref FROM requests WHERE id=?",
+            (row_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            # The row may have been deleted by a concurrent Drop — silent no-op.
+            logger.debug("HttpStorage: update_response row_id=%d missing — skipped", row_id)
+            return
+        old_ref = row[0]
+
         resp_headers = dict(getattr(resp, "headers", {}) or {})
         status_code = getattr(resp, "status", None)
         rb = getattr(resp, "body", None)
@@ -257,13 +268,19 @@ class HttpStorage(BaseSqliteStorage):
         )
         await self._db.commit()
 
-        # Save large body with the real row_id
-        if resp_body_ref == "__large__" and rb:
-            from pentool.storage.large_body_handler import LargeBodyHandler
+        from pentool.storage.large_body_handler import LargeBodyHandler
 
-            ref = LargeBodyHandler.store(row_id, "resp", rb.encode())
-            await self._db.execute("UPDATE requests SET response_body_ref=? WHERE id=?", (ref, row_id))
+        # Save large body with the real row_id
+        new_ref: str | None = None
+        if resp_body_ref == "__large__" and rb:
+            new_ref = LargeBodyHandler.store(row_id, "resp", rb.encode())
+            await self._db.execute("UPDATE requests SET response_body_ref=? WHERE id=?", (new_ref, row_id))
             await self._db.commit()
+        # Clean up the stale large-body file when the new ref is empty or
+        # points elsewhere (same rule as update_request). Storing the large
+        # body reuses the same path, so old_ref == new_ref leaves it intact.
+        if old_ref and old_ref != new_ref:
+            LargeBodyHandler.delete(old_ref)
         logger.debug("HttpStorage: update_response row_id=%d status=%s", row_id, status_code)
 
     async def update_request(self, row_id: int, req: Any) -> None:
