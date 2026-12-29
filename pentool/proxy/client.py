@@ -50,6 +50,10 @@ class ProxyClient:
         self._cmd_sock_path: str = ""
         self._evt_sock_path: str = ""
         self._cmd_sock: socket.socket | None = None
+        #: True after a command-socket timeout/EOF/error: the stream may still
+        #: carry a late reply, so the socket is discarded and reconnected before
+        #: the next command instead of being reused.
+        self._cmd_desynced: bool = False
         self._evt_sock: socket.socket | None = None
         self._tmp_dir: str = ""
         self._lock = threading.Lock()
@@ -328,6 +332,7 @@ class ProxyClient:
             reader.join(timeout=1.0)
         self._reader = None
         with self._lock:
+            self._cmd_desynced = False
             for attr in ("_cmd_sock", "_evt_sock"):
                 s = getattr(self, attr)
                 if s is not None:
@@ -402,7 +407,7 @@ class ProxyClient:
         # start() pushes it into the daemon. Mirrors ProxyServer.set_intercept
         # which tolerates being called while the proxy is not running.
         self.intercept_enabled = bool(enabled)
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 self._command({"cmd": "set_intercept", "enabled": bool(enabled)})
             except Exception:  # noqa: BLE001
@@ -420,7 +425,7 @@ class ProxyClient:
 
     def set_scope(self, hosts: list[str]) -> None:
         self.scope = list(hosts)
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 self._command({"cmd": "set_scope", "hosts": list(hosts)})
             except Exception:  # noqa: BLE001
@@ -441,7 +446,7 @@ class ProxyClient:
         pushed again by start(), mirroring set_intercept().
         """
         self._custom_headers = dict(headers or {})
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 self._command({"cmd": "set_custom_headers", "headers": dict(self._custom_headers)})
             except Exception:  # noqa: BLE001
@@ -451,7 +456,7 @@ class ProxyClient:
         # Update the local mirror immediately (TUI re-reads it to sync the
         # toolbar checkbox); when connected the daemon is told too.
         self.enforce_scope = bool(enabled)
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 self._command({"cmd": "set_enforce_scope", "enabled": bool(enabled)})
             except Exception:  # noqa: BLE001
@@ -502,7 +507,7 @@ class ProxyClient:
         Falls back to a local host_in_scope check when not connected.
         """
         host = host or ""
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 resp = self._command({"cmd": "is_in_scope", "host": host})
                 if isinstance(resp.get("in_scope"), bool):
@@ -517,7 +522,7 @@ class ProxyClient:
     @property
     def match_replace_rules(self) -> list:
         """Fetch match-replace rules from the daemon (empty when offline)."""
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 resp = self._command({"cmd": "get_rules"})
                 rules = resp.get("rules")
@@ -552,7 +557,7 @@ class ProxyClient:
                 serialized.append(r.to_dict())
             elif isinstance(r, dict):
                 serialized.append(dict(r))
-        if self._cmd_sock is not None:
+        if self._command_channel_available():
             try:
                 self._command({"cmd": "set_rules", "rules": serialized})
             except Exception:  # noqa: BLE001
@@ -588,51 +593,133 @@ class ProxyClient:
         self.intercept_enabled = bool(resp.get("intercept", self._intercept_enabled))
         self.scope = list(resp.get("scope") or self._scope)
 
-    def _command(self, cmd: dict) -> dict:
-        """Send one command on the command socket and wait for its reply line."""
+    def _command_channel_available(self) -> bool:
+        """True when a command socket exists or a desynced one should be reconnected."""
+        return self._cmd_sock is not None or self._cmd_desynced
+
+    def _reconnect_command_socket(self) -> socket.socket | None:
+        """Open a fresh command-socket connection to the running daemon.
+
+        Uses a short bounded retry: this runs from the command path after a
+        desync and must not stall the TUI for the full startup timeout when the
+        daemon is already gone.
+        """
+        path = self._cmd_sock_path
+        if not path:
+            return None
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.poll() is not None:
+                    return None
+            except Exception:  # noqa: BLE001
+                pass
+        deadline = 1.0
+        waited = 0.0
+        while waited < deadline:
+            if os.path.exists(path):
+                sock: socket.socket | None = None
+                try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(0.25)
+                    sock.connect(path)
+                    sock.settimeout(None)
+                    return sock
+                except OSError:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+            time_sleep(0.02)
+            waited += 0.02
+        return None
+
+    def _ensure_command_socket(self) -> socket.socket:
+        """Return a usable command socket, reconnecting after a desync."""
+        if self._cmd_sock is None and self._cmd_desynced:
+            fresh = self._reconnect_command_socket()
+            if fresh is not None:
+                self._cmd_sock = fresh
+                self._cmd_desynced = False
         if self._cmd_sock is None:
             raise RuntimeError("proxy client not connected")
-        payload = (json.dumps(cmd) + "\n").encode("utf-8")
+        self._cmd_desynced = False
+        return self._cmd_sock
+
+    def _handle_command_desync(self, sock: socket.socket) -> None:
+        """Discard a socket whose stream is out of sync and try to reconnect."""
         try:
-            self._cmd_sock.sendall(payload)
-        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            # The daemon is no longer accepting commands — it exited or
-            # crashed between the connect and the send. Collect any stderr
-            # the process left behind so the caller can report the real cause.
-            detail = self._collect_daemon_error()
-            msg = f"proxy daemon closed the command socket while sending '{cmd.get('cmd')}'"
-            if detail:
-                msg += f": {detail}"
-            # One warning per dead-daemon episode: the UI reads the running state many times a
-            # second, and every call used to log a full ERROR line for the same event.
-            self._running = False
-            if not getattr(self, "_daemon_gone_reported", False):
-                self._daemon_gone_reported = True
-                logger.warning("%s (%s)", msg, exc)
-            else:
-                logger.debug("%s (%s)", msg, exc)
-            raise RuntimeError(msg) from exc
+            sock.close()
+        except Exception as _e:  # noqa: BLE001
+            logger.debug("client: desynced command socket close error: %s", _e)
+        if self._cmd_sock is sock:
+            self._cmd_sock = None
+        self._cmd_desynced = True
+        fresh = self._reconnect_command_socket()
+        if fresh is not None and self._cmd_sock is None:
+            self._cmd_sock = fresh
+            self._cmd_desynced = False
+
+    def _command(self, cmd: dict) -> dict:
+        """Send one command on the command socket and wait for its reply line.
+
+        The send and the matching read happen under one lock: replies have no
+        correlation id on the wire, so concurrent callers would otherwise
+        interleave commands and each read the other's reply. A timeout, EOF or
+        socket error leaves the stream desynced; the socket is discarded,
+        reconnected for the next command, and an error reply is returned (never
+        a fabricated ok).
+        """
+        payload = (json.dumps(cmd) + "\n").encode("utf-8")
         with self._lock:
+            sock = self._ensure_command_socket()
+            try:
+                sock.sendall(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                # The daemon is no longer accepting commands — it exited or
+                # crashed between the connect and the send. Collect any stderr
+                # the process left behind so the caller can report the real cause.
+                detail = self._collect_daemon_error()
+                msg = f"proxy daemon closed the command socket while sending '{cmd.get('cmd')}'"
+                if detail:
+                    msg += f": {detail}"
+                # One warning per dead-daemon episode: the UI reads the running state many times a
+                # second, and every call used to log a full ERROR line for the same event.
+                self._running = False
+                if not getattr(self, "_daemon_gone_reported", False):
+                    self._daemon_gone_reported = True
+                    logger.warning("%s (%s)", msg, exc)
+                else:
+                    logger.debug("%s (%s)", msg, exc)
+                self._handle_command_desync(sock)
+                raise RuntimeError(msg) from exc
             data = b""
             # Bound each command's wait so a slow/closed daemon reply can never
             # hang the TUI socket loop (e.g. stop() cancelling proxy tasks).
-            self._cmd_sock.settimeout(5.0)
+            sock.settimeout(5.0)
+            failure: str | None = None
             try:
                 while b"\n" not in data:
-                    chunk = self._cmd_sock.recv(4096)
+                    chunk = sock.recv(4096)
                     if not chunk:
-                        # Peer closed without a reply (e.g. daemon exits on
-                        # stop). Treat as ok — idempotent commands.
-                        return {"ok": True}
+                        failure = (
+                            "proxy daemon closed the command socket before replying "
+                            f"to '{cmd.get('cmd')}'"
+                        )
+                        break
                     data += chunk
             except socket.timeout:
-                # No reply within the bound — report ok rather than hang.
-                return {"ok": True}
-            finally:
-                try:
-                    self._cmd_sock.settimeout(None)
-                except OSError:
-                    pass
+                failure = f"proxy daemon command '{cmd.get('cmd')}' timed out"
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                failure = f"proxy daemon command socket error during '{cmd.get('cmd')}': {exc}"
+            if failure is not None:
+                self._handle_command_desync(sock)
+                return {"ok": False, "error": failure, "disconnected": True}
+            try:
+                sock.settimeout(None)
+            except OSError:
+                pass
             line = data.split(b"\n", 1)[0]
         try:
             return json.loads(line.decode("utf-8", "replace"))
@@ -660,7 +747,7 @@ class ProxyClient:
 
     def _command_tolerant(self, cmd: dict) -> dict:
         """Send command without raising when proxy not connected (safe no-op)."""
-        if self._cmd_sock is None:
+        if not self._command_channel_available():
             return {"ok": True}
         try:
             return self._command(cmd)

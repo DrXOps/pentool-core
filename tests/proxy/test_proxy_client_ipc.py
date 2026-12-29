@@ -7,8 +7,10 @@ boundaries are faked so the tests are deterministic and cross-platform.
 from __future__ import annotations
 
 import io
+import json
 import socket
 import sys
+import threading
 import time
 import types
 from unittest.mock import MagicMock
@@ -953,19 +955,148 @@ def test_match_replace_rules_getter_and_setter(monkeypatch):
 # ── transport details ─────────────────────────────────────────────────────────
 
 
-def test_command_timeout_and_empty_chunk_return_ok():
+def test_command_timeout_and_eof_return_error_and_desync_socket():
     c = _client()
     sock = MagicMock()
     sock.recv.side_effect = socket.timeout()
     c._cmd_sock = sock
-    assert c._command({"cmd": "stop"}) == {"ok": True}
-    assert [call[0][0] for call in sock.settimeout.call_args_list] == [5.0, None]
+    resp = c._command({"cmd": "stop"})
+    assert resp.get("ok") is False
+    assert resp != {"ok": True}
+    assert "error" in resp
+    assert resp.get("disconnected") is True
+    assert [call[0][0] for call in sock.settimeout.call_args_list] == [5.0]
+    assert sock.close.called
+    assert c._cmd_sock is None
+    assert c._cmd_desynced is True
 
     c2 = _client()
     sock2 = MagicMock()
     sock2.recv.return_value = b""
     c2._cmd_sock = sock2
-    assert c2._command({"cmd": "stop"}) == {"ok": True}
+    resp2 = c2._command({"cmd": "stop"})
+    assert resp2.get("ok") is False
+    assert resp2.get("disconnected") is True
+    assert sock2.close.called
+    assert c2._cmd_sock is None
+    assert c2._cmd_desynced is True
+
+
+def test_command_timeout_reconnects_and_late_reply_is_not_read(monkeypatch):
+    c = _client()
+    old = MagicMock()
+    # The old socket still holds a late reply for the timed-out command; it
+    # must never be consumed by the following command.
+    old.recv.side_effect = [socket.timeout(), b'{"ok": true, "cmd": "get_requests"}\n']
+    c._cmd_sock = old
+    fresh = MagicMock()
+    fresh.recv.return_value = b'{"ok": true, "cmd": "status", "fresh": true}\n'
+    reconnects = []
+
+    def _reconnect():
+        reconnects.append(1)
+        return fresh
+
+    monkeypatch.setattr(c, "_reconnect_command_socket", _reconnect)
+
+    first = c._command({"cmd": "get_requests"})
+    assert first.get("ok") is False
+    assert first.get("disconnected") is True
+    assert reconnects == [1]
+    assert c._cmd_sock is fresh
+    assert c._cmd_desynced is False
+    assert old.close.called
+
+    second = c._command({"cmd": "status"})
+    assert second == {"ok": True, "cmd": "status", "fresh": True}
+    assert old.recv.call_count == 1
+    assert fresh.sendall.call_count == 1
+
+
+def test_command_after_desync_without_reconnect_raises_instead_of_reading_stale_reply():
+    c = _client()
+    sock = MagicMock()
+    sock.recv.side_effect = [socket.timeout(), b'{"ok": true, "late": true}\n']
+    c._cmd_sock = sock
+
+    first = c._command({"cmd": "status"})
+    assert first.get("ok") is False
+    assert c._cmd_sock is None
+
+    with pytest.raises(RuntimeError, match="not connected"):
+        c._command({"cmd": "status"})
+    assert sock.recv.call_count == 1
+
+
+class _PairingSocket:
+    """Fake command socket: each reply matches the oldest queued command."""
+
+    def __init__(self, delays=None, events=None):
+        self.delays = delays or {}
+        self.events = events or {}
+        self.pending = []
+        self.sent = []
+        self.closed = False
+        self.timeouts = []
+        self._lock = threading.Lock()
+
+    def sendall(self, payload):
+        cmd = json.loads(payload.decode("utf-8"))["cmd"]
+        with self._lock:
+            self.pending.append(cmd)
+        self.sent.append(cmd)
+        event = self.events.get(cmd)
+        if event is not None:
+            event.set()
+        delay = self.delays.get(cmd, 0)
+        if delay:
+            time.sleep(delay)
+
+    def recv(self, _n):
+        with self._lock:
+            if not self.pending:
+                return b""
+            cmd = self.pending.pop(0)
+        return (json.dumps({"ok": True, "cmd": cmd}) + "\n").encode("utf-8")
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def close(self):
+        self.closed = True
+
+
+def test_command_two_threads_get_replies_to_their_own_commands():
+    c = _client()
+    slow_sent = threading.Event()
+    sock = _PairingSocket(
+        delays={"slow": 0.15, "fast": 0.01},
+        events={"slow": slow_sent},
+    )
+    c._cmd_sock = sock
+    results = {}
+    errors = []
+
+    def worker(name):
+        try:
+            results[name] = c._command({"cmd": name})
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    slow = threading.Thread(target=worker, args=("slow",))
+    slow.start()
+    assert slow_sent.wait(2.0)
+    fast = threading.Thread(target=worker, args=("fast",))
+    fast.start()
+    slow.join(2.0)
+    fast.join(2.0)
+
+    assert not slow.is_alive() and not fast.is_alive()
+    assert errors == []
+    assert results == {
+        "slow": {"ok": True, "cmd": "slow"},
+        "fast": {"ok": True, "cmd": "fast"},
+    }
 
 
 def test_command_handles_multi_chunk_reply_and_settimeout_errors():
