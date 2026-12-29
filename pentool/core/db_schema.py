@@ -116,6 +116,10 @@ CREATE TABLE IF NOT EXISTS vulnerabilities (
     mitre_attack    TEXT    DEFAULT '',
     request_raw     TEXT    DEFAULT '',
     response_raw    TEXT    DEFAULT '',
+    ai_confidence   REAL    DEFAULT 0.0,
+    ai_false_positive INTEGER DEFAULT 0,
+    ai_narrative    TEXT    DEFAULT '',
+    ai_model        TEXT    DEFAULT '',
     false_positive  INTEGER NOT NULL DEFAULT 0,
     timestamp       TEXT    NOT NULL DEFAULT (datetime('now'))
 );
@@ -202,6 +206,10 @@ async def init_db(db_path: str) -> None:
             ("mitre_attack", "TEXT DEFAULT ''"),
             ("request_raw", "TEXT DEFAULT ''"),
             ("response_raw", "TEXT DEFAULT ''"),
+            ("ai_confidence", "REAL DEFAULT 0.0"),
+            ("ai_false_positive", "INTEGER DEFAULT 0"),
+            ("ai_narrative", "TEXT DEFAULT ''"),
+            ("ai_model", "TEXT DEFAULT ''"),
         ]
         for col_name, col_def in _new_vuln_cols:
             try:

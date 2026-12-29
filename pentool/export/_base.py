@@ -95,6 +95,13 @@ class FindingData:
             cwe = int(cwe_str.replace("CWE-", ""))
         except (ValueError, TypeError):
             cwe = None
+        ai_confidence = getattr(finding, "ai_confidence", 1.0)
+        if ai_confidence is None:
+            ai_confidence = 1.0
+        try:
+            ai_confidence = float(ai_confidence)
+        except (TypeError, ValueError):
+            ai_confidence = 1.0
         return cls(
             title=getattr(finding, "name", getattr(finding, "title", "")),
             severity=getattr(finding, "severity", "info"),
@@ -106,7 +113,7 @@ class FindingData:
             evidence=getattr(finding, "evidence", ""),
             description=getattr(finding, "description", ""),
             remediation=getattr(finding, "remediation", ""),
-            confidence=_confidence(getattr(finding, "ai_confidence", 1.0)),
+            confidence=_confidence(ai_confidence),
             request_raw=getattr(finding, "request_raw", ""),
             response_raw=getattr(finding, "response_raw", ""),
             type=getattr(finding, "type", ""),
