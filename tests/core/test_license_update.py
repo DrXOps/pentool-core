@@ -90,6 +90,51 @@ class TestSafeExtractTar:
             safe_extract_tar(arc, dest)
         assert not (dest / "hardlink").exists()
 
+    def test_fifo_member_refused(self, tmp_path):
+        dest = tmp_path / "out"
+        dest.mkdir()
+        arc = tmp_path / "pkg.tar.gz"
+        with tarfile.open(arc, "w:gz") as tar:
+            info = tarfile.TarInfo("pipe")
+            info.type = tarfile.FIFOTYPE
+            tar.addfile(info)
+        with pytest.raises(ValueError):
+            safe_extract_tar(arc, dest)
+        assert not (dest / "pipe").exists()
+
+    @pytest.mark.parametrize("member_type", [tarfile.CHRTYPE, tarfile.BLKTYPE])
+    def test_device_member_refused(self, tmp_path, member_type):
+        dest = tmp_path / "out"
+        dest.mkdir()
+        arc = tmp_path / "pkg.tar.gz"
+        with tarfile.open(arc, "w:gz") as tar:
+            info = tarfile.TarInfo("device")
+            info.type = member_type
+            info.devmajor = 1
+            info.devminor = 3
+            tar.addfile(info)
+        with pytest.raises(ValueError):
+            safe_extract_tar(arc, dest)
+        assert not (dest / "device").exists()
+
+    def test_fallback_when_filter_kwarg_unsupported(self, tmp_path, monkeypatch):
+        dest = tmp_path / "out"
+        dest.mkdir()
+        arc = self._make_tar(tmp_path / "x", "ok/file.txt")
+        original_extractall = tarfile.TarFile.extractall
+        calls = []
+
+        def fake_extractall(self_tar, path, *args, **kwargs):
+            calls.append(sorted(kwargs))
+            if "filter" in kwargs:
+                raise TypeError("extractall() got an unexpected keyword argument 'filter'")
+            return original_extractall(self_tar, path, *args, **kwargs)
+
+        monkeypatch.setattr(tarfile.TarFile, "extractall", fake_extractall)
+        safe_extract_tar(arc, dest)
+        assert calls == [["filter"], []]
+        assert (dest / "ok" / "file.txt").exists()
+
 
 class TestCurrentPlatform:
     @pytest.mark.parametrize(

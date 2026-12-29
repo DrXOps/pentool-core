@@ -8,6 +8,7 @@ import socket
 import threading
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -46,6 +47,33 @@ _STOP_TASK_DRAIN = 2.0
 
 
 _WRITER_CLOSE_GRACE = 0.5
+
+
+def _split_host_port(authority: str, default_port: int = 443) -> tuple[str, int]:
+    """Split an HTTP authority into ``(host, port)``.
+
+    Uses ``urlsplit`` so bracketed IPv6 literals keep their colons and come
+    back without the brackets: ``[2001:db8::1]:443`` becomes
+    ``("2001:db8::1", 443)``. Plain ``host:port``, IPv4 and bare hosts keep
+    the previous behaviour (the default port is used when none is present).
+    """
+    value = (authority or "").strip()
+    if not value:
+        return "", default_port
+    if not value.startswith("[") and value.count(":") > 1:
+        # Bare IPv6 literal without brackets — none of its colons is a port separator.
+        return value, default_port
+    try:
+        parsed = urlsplit(f"//{value}")
+        host = parsed.hostname or ""
+    except ValueError:
+        # Malformed URL — treat the whole value as a bare host.
+        return value, default_port
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return host, port if port is not None else default_port
 
 
 def _rewrite_decoded_body_headers(header_lines: list[bytes], body_length: int) -> list[bytes]:
@@ -313,7 +341,7 @@ class ProxyServer:
             return
 
         host_port = parts[1]
-        domain = host_port.split(":")[0]
+        domain, _ = _split_host_port(host_port)
 
         # Respond 200 Connection Established
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -390,9 +418,10 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         """Transparent TCP tunnel for out-of-scope hosts."""
-        port = int(host_port.split(":")[1]) if ":" in host_port else 443
+        target_host, port = _split_host_port(host_port, default_port=443)
+        target_host = _split_host_port(domain)[0] or target_host or domain
         try:
-            rem_reader, rem_writer = await asyncio.open_connection(domain, port)
+            rem_reader, rem_writer = await asyncio.open_connection(target_host, port)
         except (OSError, asyncio.TimeoutError) as exc:
             logger.debug("Tunnel connect failed %s: %s", host_port, exc)
             return
@@ -445,7 +474,7 @@ class ProxyServer:
             logger.debug("Parse error: %s", exc)
             return None
 
-        host = host_of(req.url) or req.host.split(":")[0]
+        host = host_of(req.url) or _split_host_port(req.host)[0]
         logger.debug(
             "PROXY: _handle_http: %s %s (https=%s, intercept=%s, in_scope=%s)",
             req.method,

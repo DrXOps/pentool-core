@@ -372,6 +372,29 @@ class TestHandleHttpFlows:
         assert server.requests == []
 
     @pytest.mark.asyncio
+    async def test_handle_http_fallback_keeps_ipv6_host_from_host_header(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FX-CORE-11: the Host-header fallback unwraps an IPv6 literal instead of returning '['."""
+        server = _server()
+        captured: list[str] = []
+
+        def fake_is_in_scope(host: str) -> bool:
+            captured.append(host)
+            return True
+
+        monkeypatch.setattr(server, "is_in_scope", fake_is_in_scope)
+        monkeypatch.setattr(
+            proxy_module,
+            "parse_http_request",
+            lambda raw: ParsedRequest(method="GET", url="/relative", headers={"Host": "[2001:db8::1]:8080"}),
+        )
+        response = ParsedResponse(status=200, reason="OK", headers={}, body="ok")
+        monkeypatch.setattr(server, "_send_request", AsyncMock(return_value=response))
+        raw = "GET /relative HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n"
+        result = await server._handle_http(raw, _reader(), _FakeWriter())
+        assert result is response
+        assert captured == ["2001:db8::1"]
+
+    @pytest.mark.asyncio
     async def test_forward_direct_returns_none_when_upstream_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = _server()
         server.enforce_scope = True
@@ -726,6 +749,98 @@ class TestHandleConnect:
         assert len(tls_writers) == 1
         assert tls_writers[0].closed is True
 
+    @pytest.mark.asyncio
+    async def test_connect_ipv6_authority_uses_unbracketed_host_for_cert(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FX-CORE-11: CONNECT [2001:db8::1]:443 yields host '2001:db8::1' (not '[') for TLS."""
+        server = _server()
+        server.enforce_scope = True
+        server.set_scope(["2001:db8::1"])
+        captured: list[str] = []
+
+        def fake_ssl_context(domain: str, *args: object, **kwargs: object) -> MagicMock:
+            captured.append(domain)
+            return MagicMock()
+
+        monkeypatch.setattr(proxy_module, "create_ssl_context_for_domain", fake_ssl_context)
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "start_tls", AsyncMock(side_effect=OSError("tls failed")))
+        writer = _FakeWriter()
+        raw = "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+        await server._handle_connect(raw, _reader(), writer)
+        assert writer.data() == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        assert captured == ["2001:db8::1"]
+
+    @pytest.mark.asyncio
+    async def test_connect_ipv6_tls_loop_rewrites_relative_request_with_brackets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FX-CORE-11: intercepted IPv6 requests keep a valid bracketed URL."""
+        server = _server()
+        monkeypatch.setattr(proxy_module, "create_ssl_context_for_domain", MagicMock(return_value=MagicMock()))
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "start_tls", AsyncMock(return_value=MagicMock()))
+        handled: list[str] = []
+
+        async def fake_handle_http(raw_req: str, reader: object, writer: object, is_https: bool = False) -> object:
+            handled.append(raw_req)
+            return ParsedResponse(status=200, reason="OK", headers={}, body="ok")
+
+        monkeypatch.setattr(server, "_handle_http", fake_handle_http)
+        monkeypatch.setattr(
+            server,
+            "_read_http_message",
+            AsyncMock(side_effect=["GET /relative HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n", ""]),
+        )
+        await server._handle_connect(
+            "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n", _reader(), _FakeWriter()
+        )
+        assert len(handled) == 1
+        assert handled[0].startswith("GET https://[2001:db8::1]:443/relative HTTP/1.1")
+
+    @pytest.mark.asyncio
+    async def test_out_of_scope_ipv6_connect_uses_raw_tunnel(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FX-CORE-11: out-of-scope IPv6 CONNECT tunnels with the unbracketed host."""
+        server = _server()
+        server.enforce_scope = True
+        server.set_scope(["allowed.example.com"])
+        tunnel = AsyncMock()
+        monkeypatch.setattr(server, "_tunnel_raw", tunnel)
+        writer = _FakeWriter()
+        reader = _reader()
+        raw = "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+        await server._handle_connect(raw, reader, writer)
+        assert writer.data() == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        tunnel.assert_awaited_once_with("2001:db8::1", "[2001:db8::1]:443", reader, writer)
+
+    @pytest.mark.asyncio
+    async def test_connect_ipv4_authority_parsed_as_before(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FX-CORE-11: IPv4 host:port keeps the previous CONNECT behaviour."""
+        server = _server()
+        server.enforce_scope = True
+        server.set_scope(["allowed.example.com"])
+        tunnel = AsyncMock()
+        monkeypatch.setattr(server, "_tunnel_raw", tunnel)
+        writer = _FakeWriter()
+        reader = _reader()
+        raw = "CONNECT 127.0.0.1:8443 HTTP/1.1\r\nHost: 127.0.0.1:8443\r\n\r\n"
+        await server._handle_connect(raw, reader, writer)
+        assert writer.data() == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        tunnel.assert_awaited_once_with("127.0.0.1", "127.0.0.1:8443", reader, writer)
+
+    def test_ipv6_host_certificate_has_ip_san(self, tmp_path) -> None:
+        """FX-CORE-11: the extracted IPv6 host produces a valid certificate (IP SAN, not '[')."""
+        from cryptography import x509
+
+        from pentool.utils.cert import generate_ca_cert, generate_domain_cert
+
+        ca_cert_path, ca_key_path = generate_ca_cert(str(tmp_path / "certs"))
+        cert_pem, _ = generate_domain_cert("2001:db8::1", ca_cert_path, ca_key_path)
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        common_names = [attr.value for attr in cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)]
+        assert common_names == ["2001:db8::1"]
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        assert any(isinstance(name, x509.IPAddress) and str(name.value) == "2001:db8::1" for name in san)
+
 
 class TestTunnelRaw:
     @pytest.mark.asyncio
@@ -784,6 +899,41 @@ class TestTunnelRaw:
         await asyncio.sleep(0.01)
         assert writer.closed is True
         assert rem_writer.closed is True
+
+    def test_split_host_port_handles_ipv6_ipv4_and_hostname(self) -> None:
+        """FX-CORE-11: authority parsing returns an unbracketed host and a separate port."""
+        from pentool.modules.proxy import _split_host_port
+
+        assert _split_host_port("[2001:db8::1]:443") == ("2001:db8::1", 443)
+        assert _split_host_port("[2001:db8::1]:8443") == ("2001:db8::1", 8443)
+        assert _split_host_port("[2001:db8::1]") == ("2001:db8::1", 443)
+        assert _split_host_port("2001:db8::1") == ("2001:db8::1", 443)
+        assert _split_host_port("127.0.0.1:8080") == ("127.0.0.1", 8080)
+        assert _split_host_port("example.com:8443") == ("example.com", 8443)
+        assert _split_host_port("example.com") == ("example.com", 443)
+        assert _split_host_port("") == ("", 443)
+
+    @pytest.mark.asyncio
+    async def test_ipv6_authority_parses_port_and_connects_to_unbracketed_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FX-CORE-11: _tunnel_raw no longer raises ValueError on '[2001:db8::1]:8443'."""
+        rem_reader = _reader()
+        rem_writer = _FakeWriter()
+        open_connection = AsyncMock(return_value=(rem_reader, rem_writer))
+        monkeypatch.setattr(asyncio, "open_connection", open_connection)
+        writer = _FakeWriter()
+        await _server()._tunnel_raw("2001:db8::1", "[2001:db8::1]:8443", _reader(b"x"), writer)
+        open_connection.assert_awaited_once_with("2001:db8::1", 8443)
+        assert writer.closed is True
+        assert rem_writer.closed is True
+
+    @pytest.mark.asyncio
+    async def test_ipv6_authority_without_port_defaults_to_443(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        open_connection = AsyncMock(return_value=(_reader(), _FakeWriter()))
+        monkeypatch.setattr(asyncio, "open_connection", open_connection)
+        await _server()._tunnel_raw("2001:db8::1", "[2001:db8::1]", _reader(), _FakeWriter())
+        open_connection.assert_awaited_once_with("2001:db8::1", 443)
 
 
 class TestStopBranches:

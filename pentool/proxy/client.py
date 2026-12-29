@@ -703,10 +703,7 @@ class ProxyClient:
                 while b"\n" not in data:
                     chunk = sock.recv(4096)
                     if not chunk:
-                        failure = (
-                            "proxy daemon closed the command socket before replying "
-                            f"to '{cmd.get('cmd')}'"
-                        )
+                        failure = f"proxy daemon closed the command socket before replying to '{cmd.get('cmd')}'"
                         break
                     data += chunk
             except socket.timeout:

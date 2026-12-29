@@ -931,10 +931,7 @@ class TestCheckAndUpdateProPackage:
             redownload_called = True
             return True
 
-        warning = (
-            "Version mismatch: Pentool 0.4.0 is installed, but the PRO package "
-            "was built for version 0.3.3."
-        )
+        warning = "Version mismatch: Pentool 0.4.0 is installed, but the PRO package was built for version 0.3.3."
         import pentool
 
         with (

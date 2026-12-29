@@ -34,19 +34,29 @@ def verify_pro_package_signature(archive_bytes: bytes, signature_b64: str) -> bo
 def safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     """Extract a tar.gz archive, refusing any member that would escape dest_dir.
 
-    Guards against path traversal (../../) and absolute-path members —
-    the archive is fetched over the network and, even though it is
-    signature-verified, defense in depth costs nothing here.
+    Guards against path traversal (../../), absolute-path members, links and
+    special files (devices/FIFOs) — the archive is fetched over the network
+    and, even though it is signature-verified, defense in depth costs nothing
+    here. Only regular files and directories are allowed.
     """
     dest_dir = dest_dir.resolve()
     with tarfile.open(archive_path, "r:gz") as tar:
         for member in tar.getmembers():
             if member.issym() or member.islnk():
                 raise ValueError(f"Unsafe link in PRO package archive: {member.name}")
+            if member.isdev() or member.isfifo():
+                raise ValueError(f"Unsafe special file in PRO package archive: {member.name}")
+            if not (member.isreg() or member.isdir()):
+                raise ValueError(f"Unsupported member type in PRO package archive: {member.name}")
             member_path = (dest_dir / member.name).resolve()
             if not member_path.is_relative_to(dest_dir):
                 raise ValueError(f"Unsafe path in PRO package archive: {member.name}")
-        tar.extractall(dest_dir)  # noqa: S202 — members already validated above
+        try:
+            tar.extractall(dest_dir, filter="data")
+        except TypeError:
+            # Python without extraction filters (pre-3.12) — members were
+            # validated above, so the plain call is safe.
+            tar.extractall(dest_dir)  # noqa: S202 — members already validated above
 
 
 def current_platform() -> str:
