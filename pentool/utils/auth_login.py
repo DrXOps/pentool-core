@@ -21,6 +21,7 @@ import time
 from typing import Any, Optional
 from urllib.parse import quote_plus
 
+from pentool.utils.headers import response_header
 from pentool.utils.html_forms import find_login_form, parse_html_forms
 from pentool.utils.logging import get_logger
 
@@ -135,22 +136,6 @@ def _response_set_cookies(response: object) -> list[str]:
             continue
         cookies.extend(_iter_cookie_strings(value))
     return cookies
-
-
-def _get_header(response: object, name: str) -> str:
-    headers = getattr(response, "headers", None)
-    if not headers:
-        return ""
-    try:
-        items = headers.items() if hasattr(headers, "items") else []
-    except Exception:
-        items = []
-    for key, value in items:
-        if str(key).lower() == name.lower():
-            if isinstance(value, (list, tuple)):
-                return str(value[0]) if value else ""
-            return str(value)
-    return ""
 
 
 def _session_cookie(response: object, preferred: str = "PHPSESSID") -> tuple[str, str]:
@@ -434,7 +419,7 @@ async def _do_login(
     if post_resp.status in (401, 403):
         raise RuntimeError(f"login POST {post_url}: status {post_resp.status}")
     if post_resp.status in (301, 302, 303, 307, 308):
-        loc = _get_header(post_resp, "Location")
+        loc = response_header(post_resp, "Location")
         if "login" in loc.lower():
             raise RuntimeError(f"auth failed: redirected to {loc}")
 
@@ -447,7 +432,7 @@ async def _do_login(
     # 3) Confirm on the app page: not redirected to login and not a login page.
     index_resp = await http_client.send(_req("GET", index_url, cookie_fragment))
     if index_resp.status in (301, 302, 303, 307, 308):
-        loc = _get_header(index_resp, "Location")
+        loc = response_header(index_resp, "Location")
         if "login" in loc.lower():
             raise RuntimeError(f"auth failed: redirected to {loc}")
     if index_resp.status in (401, 403):

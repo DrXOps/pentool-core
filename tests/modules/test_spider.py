@@ -50,6 +50,12 @@ class TestSpiderResult:
 
 
 class TestSpiderFormField:
+    def test_form_field_is_the_shared_html_form_field(self):
+        from pentool.utils.html_forms import HTMLFormField
+
+        assert FormField is HTMLFormField
+        assert FormField(name="q") == HTMLFormField(name="q")
+
     def test_form_field_defaults(self):
         field = FormField(name="username")
         assert field.type == "text"

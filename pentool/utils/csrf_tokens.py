@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, quote_plus, unquote_plus, urljoin, urlparse
 
+from pentool.utils.headers import response_header
 from pentool.utils.html_forms import parse_html_forms
 
 # Hidden field names that commonly carry a per-session/per-request token.
@@ -285,22 +286,6 @@ def apply_hidden_fields(request: object, hidden_fields: dict[str, str], skip_fie
     return refreshed, True
 
 
-def _header_value(response: object, name: str) -> str:
-    headers = getattr(response, "headers", None)
-    if not headers:
-        return ""
-    try:
-        items = headers.items() if hasattr(headers, "items") else []
-    except Exception:
-        items = []
-    for key, value in items:
-        if str(key).lower() == name.lower():
-            if isinstance(value, (list, tuple)):
-                return str(value[0]) if value else ""
-            return str(value)
-    return ""
-
-
 def is_token_rejected(response: object) -> bool:
     """True when a POST response signals a stale/invalid token or lost session."""
     if response is None:
@@ -311,7 +296,7 @@ def is_token_rejected(response: object) -> bool:
     if is_login_page(status, final_url, body):
         return True
     if status in (301, 302, 303, 307, 308):
-        location = _header_value(response, "Location")
+        location = response_header(response, "Location")
         try:
             loc_path = urlparse(location).path or location
         except ValueError:

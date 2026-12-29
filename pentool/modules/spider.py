@@ -23,6 +23,7 @@ from pentool.modules.harvest import (
     sitemap_urls_from_robots,
 )
 from pentool.utils.custom_headers import merge_headers
+from pentool.utils.html_forms import HTMLFormField
 from pentool.utils.lightpanda import is_lightpanda_available, lightpanda_fetch_html
 from pentool.utils.rate_limit import wait_for_slot
 from pentool.utils.scope import domain_in_scope
@@ -283,13 +284,9 @@ _PATH_SEGMENT_RE = re.compile(
 _URL_ATTRIBUTES = ["href", "action", "src", "data-url", "data-href", "data-src", "data-action", "data-link", "content"]
 
 
-@dataclass
-class FormField:
-    """HTML form field."""
-
-    name: str
-    type: str = "text"
-    value: str = ""
+# HTML form fields are shared with the stdlib form parser (utils.html_forms);
+# keep the historical spider name as an alias for existing callers/tests.
+FormField = HTMLFormField
 
 
 @dataclass

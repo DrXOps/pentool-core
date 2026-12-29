@@ -9,7 +9,8 @@ from __future__ import annotations
 import csv
 import io
 
-from pentool.export import BaseExporter, FindingData, ReportData, redact_oast_token, sanitize_csv_cell
+from pentool.export import BaseExporter, ReportData, redact_oast_token, sanitize_csv_cell
+from pentool.export._base import severity_impact
 
 
 class BugcrowdExporter(BaseExporter):
@@ -49,20 +50,8 @@ class BugcrowdExporter(BaseExporter):
                 redact_oast_token(f.description),
                 redact_oast_token(f.remediation),
                 redact_oast_token(f.evidence[:500]) if f.evidence else "",
-                self._impact(f),
+                severity_impact(f.severity),
                 f"https://cwe.mitre.org/data/definitions/{f.cwe}.html" if f.cwe else "",
             ]
             writer.writerow([sanitize_csv_cell(cell) for cell in cells])
         return buf.getvalue()
-
-    def _impact(self, f: FindingData) -> str:
-        sev = f.severity.lower()
-        if sev == "critical":
-            return "Complete compromise of confidentiality, integrity, and availability"
-        if sev == "high":
-            return "Significant impact on data security or system availability"
-        if sev == "medium":
-            return "Moderate security impact under specific conditions"
-        if sev == "low":
-            return "Minor security concern, limited impact"
-        return "Informational issue"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 from pentool.export import BaseExporter, FindingData, ReportData, redact_oast_token
+from pentool.export._base import severity_impact
 
 
 class DefectDojoExporter(BaseExporter):
@@ -42,7 +43,7 @@ class DefectDojoExporter(BaseExporter):
                 redact_oast_token(f.response_raw[:2000]) if f.response_raw else "",
             ],
             "vuln_id_from_tool": redact_oast_token(f.type),
-            "impact": self._impact(f),
+            "impact": severity_impact(f.severity),
             "active": True,
             "verified": f.confidence == "firm",
         }
@@ -68,15 +69,3 @@ class DefectDojoExporter(BaseExporter):
             parts.append("```")
             parts.append("")
         return "\n".join(parts)
-
-    def _impact(self, f: FindingData) -> str:
-        sev = f.severity.lower()
-        if sev == "critical":
-            return "Complete compromise of confidentiality, integrity, and availability"
-        if sev == "high":
-            return "Significant impact on data security or system availability"
-        if sev == "medium":
-            return "Moderate security impact under specific conditions"
-        if sev == "low":
-            return "Minor security concern, limited impact"
-        return "Informational issue"

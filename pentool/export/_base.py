@@ -5,15 +5,16 @@ Separated from __init__.py to avoid circular imports:
   __init__ → markdown → _base (good)
 """
 
-import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from pentool.utils.oast_tokens import OAST_CAPTURE_PATH_RE
+
 # Capture path segment: /oast/c/<token>. The token is a secret and must never
 # leak into exported reports; legacy/raw findings may still carry it.
-_OAST_CAPTURE_PATH_RE = re.compile(r"(?i)(/oast/c/)([^/\s?#\"'&<>]+)")
+_OAST_CAPTURE_PATH_RE = OAST_CAPTURE_PATH_RE
 _OAST_REDACTED = "[redacted]"
 
 # Finding fields that may contain a capture URL/token and must be redacted.
@@ -57,6 +58,20 @@ def sanitize_csv_cell(value: object) -> str:
     if text.startswith(_CSV_FORMULA_PREFIXES):
         return "'" + text
     return text
+
+
+def severity_impact(severity: str) -> str:
+    """Human-readable impact statement shared by Bugcrowd and DefectDojo exporters."""
+    sev = severity.lower()
+    if sev == "critical":
+        return "Complete compromise of confidentiality, integrity, and availability"
+    if sev == "high":
+        return "Significant impact on data security or system availability"
+    if sev == "medium":
+        return "Moderate security impact under specific conditions"
+    if sev == "low":
+        return "Minor security concern, limited impact"
+    return "Informational issue"
 
 
 @dataclass

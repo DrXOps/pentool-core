@@ -175,7 +175,25 @@ def load_payloads_from_file(path: str) -> list[str]:
     return result
 
 
-class FilePayloadSource:
+class PayloadSource:
+    """Base for lazy payload sources with a shared bounded ``head()`` preview."""
+
+    __slots__ = ()
+
+    def __iter__(self) -> Iterator[str]:
+        raise NotImplementedError
+
+    def head(self, n: int) -> list[str]:
+        """Return up to the first `n` values — never materializes the rest."""
+        result: list[str] = []
+        for value in self:
+            if len(result) >= n:
+                break
+            result.append(value)
+        return result
+
+
+class FilePayloadSource(PayloadSource):
     """Streaming file-backed payload set — one line at a time, O(1) memory.
 
     Supports repeated iteration (reopens file on each __iter__).
@@ -261,7 +279,7 @@ class FilePayloadSource:
         return f"FilePayloadSource({self.path!r}, count={self._count!r})"
 
 
-class NumericPayloadSource:
+class NumericPayloadSource(PayloadSource):
     """Lazily-iterated numeric range (same interface as FilePayloadSource, backed by range()).
 
     but ``_refresh_payload_list()`` used to render one ``ListItem``/``Label``
@@ -293,20 +311,11 @@ class NumericPayloadSource:
     def __bool__(self) -> bool:
         return len(self) > 0
 
-    def head(self, n: int) -> list[str]:
-        """Return up to the first `n` values — never materializes the rest."""
-        result: list[str] = []
-        for value in self:
-            if len(result) >= n:
-                break
-            result.append(value)
-        return result
-
     def __repr__(self) -> str:
         return f"NumericPayloadSource(start={self.start}, end={self.end}, step={self.step})"
 
 
-class CharPayloadSource:
+class CharPayloadSource(PayloadSource):
     """Lazily-iterated charset brute-force generator (streaming, O(1) len, head)."""
 
     __slots__ = ("charset", "min_len", "max_len")
@@ -332,20 +341,11 @@ class CharPayloadSource:
     def __bool__(self) -> bool:
         return len(self) > 0
 
-    def head(self, n: int) -> list[str]:
-        """Return up to the first `n` values — never enumerates the rest."""
-        result: list[str] = []
-        for value in self:
-            if len(result) >= n:
-                break
-            result.append(value)
-        return result
-
     def __repr__(self) -> str:
         return f"CharPayloadSource(charset={self.charset!r}, min_len={self.min_len}, max_len={self.max_len})"
 
 
-class ChainedPayloadSource:
+class ChainedPayloadSource(PayloadSource):
     """Concatenates lazy payload sources without materializing them."""
 
     __slots__ = ("_sources",)
@@ -370,15 +370,6 @@ class ChainedPayloadSource:
 
     def __bool__(self) -> bool:
         return any(bool(s) for s in self._sources)
-
-    def head(self, n: int) -> list[str]:
-        """Return up to the first `n` values across all chained sources."""
-        result: list[str] = []
-        for value in self:
-            if len(result) >= n:
-                break
-            result.append(value)
-        return result
 
     def __repr__(self) -> str:
         return f"ChainedPayloadSource({self._sources!r})"

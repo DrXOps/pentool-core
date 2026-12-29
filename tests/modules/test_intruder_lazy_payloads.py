@@ -467,3 +467,32 @@ class TestChainedPayloadSource:
 
         chained = ChainedPayloadSource(NumericPayloadSource(0, 10_000_000), ["x"])
         assert len(chained) == 10_000_001
+
+
+class TestPayloadSourceSharedHead:
+    def test_all_sources_share_the_base_head(self) -> None:
+        from pentool.modules.intruder import (
+            ChainedPayloadSource,
+            CharPayloadSource,
+            FilePayloadSource,
+            NumericPayloadSource,
+            PayloadSource,
+        )
+
+        sources = [
+            NumericPayloadSource(0, 10),
+            CharPayloadSource("ab", 1, 2),
+            ChainedPayloadSource(["a", "b"], ["c", "d"]),
+        ]
+        for source in sources:
+            assert isinstance(source, PayloadSource)
+            assert source.head(3) == list(source)[:3]
+            assert not hasattr(source, "__dict__")  # __slots__ preserved on the base class
+
+        assert NumericPayloadSource(0, 10).head(0) == []
+        assert ChainedPayloadSource(["a", "b"], ["c", "d"]).head(4) == ["a", "b", "c", "d"]
+
+        file_source = FilePayloadSource(__file__)
+        assert isinstance(file_source, PayloadSource)
+        assert file_source.head(2) == list(file_source)[:2]
+        assert not hasattr(file_source, "__dict__")
