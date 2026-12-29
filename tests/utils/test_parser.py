@@ -11,6 +11,8 @@ import pytest
 from pentool.utils.parser import (
     ParsedRequest,
     ParsedResponse,
+    build_http_request,
+    build_http_response,
     parse_http_request,
     parse_http_response,
     response_raw_from_parsed,
@@ -163,6 +165,55 @@ class TestParseHttpRequest:
         assert "line1" in req.body
         assert "line3" in req.body
 
+    def test_plain_get_empty_body(self) -> None:
+        raw = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        req = parse_http_request(raw)
+        assert req.method == "GET"
+        assert req.headers == {"Host": "x"}
+        assert req.body == ""
+
+    def test_leading_blank_lines_ignored(self) -> None:
+        """Characterizing: leading empty lines before the request line are skipped."""
+        raw = "\r\n\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        req = parse_http_request(raw)
+        assert req.method == "GET"
+        assert req.headers.get("Host") == "example.com"
+        assert req.body == ""
+
+    def test_header_whitespace_normalized(self) -> None:
+        """Characterizing: request line and headers are trimmed as before."""
+        raw = "  GET /path HTTP/1.1  \r\nHost:  example.com  \r\nX-Test:  val  \r\n\r\n"
+        req = parse_http_request(raw)
+        assert req.method == "GET"
+        assert req.url == "http://example.com/path"
+        assert req.headers == {"Host": "example.com", "X-Test": "val"}
+
+    @pytest.mark.parametrize(
+        "body",
+        ["abc\n", " abc", "body\n\n", "  body with trailing \n "],
+    )
+    def test_body_preserved_verbatim(self, body: str) -> None:
+        """FX-CORE-20: leading/trailing whitespace and newlines of the body survive."""
+        raw = "POST / HTTP/1.1\r\nHost: example.com\r\n\r\n" + body
+        req = parse_http_request(raw)
+        assert req.body == body
+
+    def test_roundtrip_preserves_body(self) -> None:
+        body = "  body with trailing \n "
+        raw = (
+            "POST /submit HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            f"Content-Length: {len(body.encode())}\r\n"
+            "User-Agent: ua\r\n"
+            "Accept: */*\r\n"
+            "Accept-Language: en\r\n"
+            "Connection: close\r\n"
+            "\r\n" + body
+        )
+        req = parse_http_request(raw)
+        assert req.body == body
+        assert build_http_request(req) == raw
+
 
 class TestParseHttpResponse:
     def test_simple_200(self) -> None:
@@ -192,3 +243,37 @@ class TestParseHttpResponse:
         raw = "HTTP/1.0 200 OK\r\n\r\nbody"
         resp = parse_http_response(raw)
         assert resp.http_version == "HTTP/1.0"
+
+    def test_leading_blank_lines_ignored(self) -> None:
+        """Characterizing: leading empty lines before the status line are skipped."""
+        raw = "\r\n\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody"
+        resp = parse_http_response(raw)
+        assert resp.status == 200
+        assert resp.headers == {"Content-Type": "text/plain"}
+        assert resp.body == "body"
+
+    def test_header_whitespace_normalized(self) -> None:
+        """Characterizing: status line and headers are trimmed as before."""
+        raw = "  HTTP/1.1 200 OK  \r\nX-Test:  val  \r\nSet-Cookie:  a=1  \r\n\r\n"
+        resp = parse_http_response(raw)
+        assert resp.status == 200
+        assert resp.reason == "OK"
+        assert resp.headers == {"X-Test": "val", "Set-Cookie": "a=1"}
+        assert resp.set_cookies == ["a=1"]
+
+    @pytest.mark.parametrize(
+        "body",
+        ["abc\n", " abc", "body\n\n", "  body with trailing \n "],
+    )
+    def test_body_preserved_verbatim(self, body: str) -> None:
+        """FX-CORE-20: response body whitespace/newlines survive parsing."""
+        raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n" + body
+        resp = parse_http_response(raw)
+        assert resp.body == body
+
+    def test_roundtrip_preserves_body(self) -> None:
+        body = "  body with trailing \n "
+        raw = f"HTTP/1.1 200 OK\r\nX: 1\r\nContent-Length: {len(body.encode())}\r\n\r\n" + body
+        resp = parse_http_response(raw)
+        assert resp.body == body
+        assert build_http_response(resp) == raw

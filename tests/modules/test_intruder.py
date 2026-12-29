@@ -82,6 +82,48 @@ class TestSubstitutePayload:
         result = substitute_payload(template, ["any"])
         assert result == template
 
+    def test_payload_containing_marker_char_is_literal(self) -> None:
+        """FX-CORE-18: inserted values are never rescanned for § markers."""
+        from pentool.modules.intruder import substitute_payload
+
+        result = substitute_payload(
+            "GET /?a=§x§&b=§y§ HTTP/1.1",
+            ["a§b", "2"],
+        )
+        assert result == "GET /?a=a§b&b=2 HTTP/1.1"
+
+    def test_payload_containing_marker_char_last_position(self) -> None:
+        from pentool.modules.intruder import substitute_payload
+
+        result = substitute_payload("user=§u§&pass=§p§", ["root", "to§or"])
+        assert result == "user=root&pass=to§or"
+
+    def test_payload_with_two_markers_not_rescanned(self) -> None:
+        from pentool.modules.intruder import substitute_payload
+
+        # Only the original ``§x§`` marker is substituted; § in the value is literal.
+        assert substitute_payload("§x§", ["a§b§c"]) == "a§b§c"
+        assert substitute_payload("pre-§x§-post", ["a§b§c"]) == "pre-a§b§c-post"
+
+    def test_marker_char_with_trailing_unpaired_marker_preserved(self) -> None:
+        from pentool.modules.intruder import substitute_payload
+
+        # Single original pair ``§b§``; value containing § must not pair with
+        # the trailing unpaired § of the template.
+        assert substitute_payload("a§b§c§", ["x§y"]) == "ax§yc§"
+
+    def test_unpaired_marker_left_untouched(self) -> None:
+        """Characterizing: an unpaired § does not trigger a substitution."""
+        from pentool.modules.intruder import substitute_payload
+
+        assert substitute_payload("a§b", ["X"]) == "a§b"
+        assert substitute_payload("§a§ tail§", ["X"]) == "X tail§"
+
+    def test_fewer_payloads_uses_empty_string(self) -> None:
+        from pentool.modules.intruder import substitute_payload
+
+        assert substitute_payload("§a§ §b§ §c§", ["X", "Y"]) == "X Y "
+
 
 class TestPayloadGenerators:
     def test_load_payloads_from_file(self, tmp_path: Path) -> None:

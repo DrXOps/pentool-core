@@ -97,20 +97,28 @@ def substitute_payload(template: str, payload_values: list[str]) -> str:
 
     Replaces markers left to right. If payload_values has fewer items than markers —
     remaining markers are replaced with empty string.
+
+    Markers are located only in the original template; inserted values are never
+    rescanned, so a payload containing "§" is inserted literally.
     """
-    result = template
+    parts: list[str] = []
     idx = 0
-    while True:
-        start = result.find("§")
+    pos = 0
+    while pos < len(template):
+        start = template.find("§", pos)
         if start == -1:
+            parts.append(template[pos:])
             break
-        end = result.find("§", start + 1)
+        end = template.find("§", start + 1)
         if end == -1:
+            # Unpaired marker — leave the remainder of the template untouched.
+            parts.append(template[pos:])
             break
-        value = payload_values[idx] if idx < len(payload_values) else ""
-        result = result[:start] + value + result[end + 1 :]
+        parts.append(template[pos:start])
+        parts.append(payload_values[idx] if idx < len(payload_values) else "")
         idx += 1
-    return result
+        pos = end + 1
+    return "".join(parts)
 
 
 def count_markers(template: str) -> int:

@@ -87,8 +87,11 @@ def parse_http_request(raw: str) -> ParsedRequest:
     Raises:
         ValueError: If the string is not a valid HTTP request.
     """
-    raw = raw.strip()
-    if not raw:
+    # Strip only leading whitespace before the request line; the body after the
+    # header separator must be preserved verbatim (including leading/trailing
+    # spaces and newlines).
+    raw = raw.lstrip()
+    if not raw.strip():
         raise ValueError("Empty HTTP request")
 
     # Split headers and body
@@ -151,8 +154,10 @@ def parse_http_response(raw: str) -> ParsedResponse:
     Raises:
         ValueError: If the string is not a valid HTTP response.
     """
-    raw = raw.strip()
-    if not raw:
+    # Strip only leading whitespace before the status line; the body after the
+    # header separator must be preserved verbatim.
+    raw = raw.lstrip()
+    if not raw.strip():
         raise ValueError("Empty HTTP response")
 
     if "\r\n\r\n" in raw:
