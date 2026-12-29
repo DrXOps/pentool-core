@@ -24,6 +24,7 @@ from pentool.modules.intruder import (
     generate_numeric_payloads,
     load_payloads_from_file,
     process_payload,
+    write_results_csv,
 )
 from pentool.storage.intruder_storage import IntruderStorage
 
@@ -47,6 +48,7 @@ __all__ = [
     "generate_numeric_payloads",
     "load_payloads_from_file",
     "process_payload",
+    "write_results_csv",
 ]
 
 
@@ -165,9 +167,38 @@ class IntruderAPI(ExportableAPI):
         """
         return generate_char_payloads(charset, min_len, max_len)
 
-    def export_csv(self, path: str) -> None:
+    def export_csv(self, path: str, attack_id: str | None = None) -> bool:
+        """Export intruder results to a CSV file.
+
+        Without `attack_id`: exports the current in-memory attack's results
+        (backward-compatible behavior).
+
+        With `attack_id`: exports the results stored in the project DB for that
+        attack (falling back to the in-memory attack only when it *is* that
+        attack and the DB has no rows for it yet). Returns True when a CSV was
+        written and False when there was nothing to export (no attack / no
+        results for that attack id) — the file is not created in that case.
+        """
+        if attack_id is not None:
+            results = self._results_for_attack(attack_id)
+            if not results:
+                return False
+            write_results_csv(path, results)
+            return True
         if self._attack:
             self._attack.export_csv(path)
+            return True
+        return False
+
+    def _results_for_attack(self, attack_id: str) -> list[IntruderResult]:
+        """Results for `attack_id` from the DB, else from the matching in-memory attack."""
+        loader = getattr(self._repo, "get_results_sync", None)
+        results = list(loader(attack_id=attack_id) or []) if callable(loader) else []
+        if results:
+            return results
+        if self._attack is not None and getattr(self._attack, "attack_id", None) == attack_id:
+            return list(getattr(self._attack, "results", []) or [])
+        return []
 
     # ── State persistence (tabs) ───────────────────────────────────────────────
 

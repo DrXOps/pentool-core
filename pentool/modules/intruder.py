@@ -561,6 +561,30 @@ def _parse_retry_after(headers) -> float | None:
     return None
 
 
+def write_results_csv(path: str, results: list[IntruderResult]) -> None:
+    """Write intruder results as CSV.
+
+    Shared by the in-memory attack export (`IntruderAttack.export_csv`) and the
+    DB-backed export by attack id (`IntruderAPI.export_csv`), so both produce
+    the same columns/order.
+    """
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["#", "Payloads", "Status", "Length", "Time(ms)", "Error", "Timestamp"])
+        for r in results:
+            writer.writerow(
+                [
+                    r.request_number,
+                    " | ".join(r.payload_values),
+                    r.response_status or "",
+                    r.response_length or "",
+                    r.response_time_ms or "",
+                    r.error or "",
+                    r.timestamp.isoformat(),
+                ]
+            )
+
+
 class IntruderAttack:
     """Runs an intruder attack (sniper/batteringram/pitchfork/clusterbomb)."""
 
@@ -1006,18 +1030,4 @@ class IntruderAttack:
         self._is_running = False
 
     def export_csv(self, path: str) -> None:
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["#", "Payloads", "Status", "Length", "Time(ms)", "Error", "Timestamp"])
-            for r in self._results:
-                writer.writerow(
-                    [
-                        r.request_number,
-                        " | ".join(r.payload_values),
-                        r.response_status or "",
-                        r.response_length or "",
-                        r.response_time_ms or "",
-                        r.error or "",
-                        r.timestamp.isoformat(),
-                    ]
-                )
+        write_results_csv(path, self._results)

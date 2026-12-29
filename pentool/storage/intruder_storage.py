@@ -37,6 +37,7 @@ tests/unit/api/test_intruder_storage.py) is preserved because
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -107,6 +108,29 @@ def row_to_result_fields(
         "error": row[9],
         "timestamp": timestamp,
     }
+
+
+def _rows_to_results(rows: Sequence[Sequence[Any]]) -> list[IntruderResult]:
+    """Convert `intruder_results` rows (same column order as the SELECTs below)
+    into `IntruderResult` objects."""
+    results = []
+    for row in rows:
+        try:
+            ts = datetime.fromisoformat(row[10])
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+        except Exception:
+            ts = datetime.now(timezone.utc)
+        results.append(
+            IntruderResult(
+                **row_to_result_fields(
+                    row,
+                    timestamp=ts,
+                    payload_values=json.loads(row[3]) if row[3] else [],
+                )
+            )
+        )
+    return results
 
 
 class IntruderStorage(BaseSqliteStorage):
@@ -328,24 +352,50 @@ class IntruderStorage(BaseSqliteStorage):
 
         cursor = await db.execute(sql, params + [limit])
         rows = await cursor.fetchall()
-        results = []
-        for row in rows:
+        return _rows_to_results(rows)
+
+    def get_results_sync(
+        self,
+        attack_id: str | None = None,
+        limit: int = 100000,
+        tab_uid: str = "",
+    ) -> list[IntruderResult]:
+        """Synchronous read of intruder results from the project DB.
+
+        Mirrors `get_batch`'s attack_id/tab_uid filtering, but uses a plain
+        `sqlite3` connection so synchronous callers (e.g. CSV export by attack
+        id from `IntruderAPI.export_csv`) do not need a running event loop or
+        the object's async connection. Returns [] when there is no DB path,
+        the table is missing, or nothing matches.
+        """
+        db_path = self._db_path
+        if not db_path:
+            return []
+
+        base_where = ""
+        params: list[Any] = []
+        if attack_id:
+            base_where = "WHERE attack_id = ?"
+            params = [attack_id]
+        elif tab_uid:
+            base_where = "WHERE tab_uid = ?"
+            params = [tab_uid]
+        order = "ORDER BY request_number" if attack_id else "ORDER BY timestamp DESC"
+        sql = f"""SELECT id, attack_id, request_number, payload_values, request_raw,
+                         response_raw, response_status, response_length, response_time_ms, error, timestamp
+                  FROM intruder_results {base_where} {order} LIMIT ?"""
+        try:
+            conn = sqlite3.connect(db_path, timeout=15)
             try:
-                ts = datetime.fromisoformat(row[10])
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-            except Exception:
-                ts = datetime.now(timezone.utc)
-            results.append(
-                IntruderResult(
-                    **row_to_result_fields(
-                        row,
-                        timestamp=ts,
-                        payload_values=json.loads(row[3]) if row[3] else [],
-                    )
-                )
-            )
-        return results
+                rows = conn.execute(sql, params + [limit]).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            from pentool.core.logging import get_logger
+
+            get_logger(__name__).debug("get_results_sync failed", exc_info=True)
+            return []
+        return _rows_to_results(rows)
 
     # ── Alias for backward compatibility ──────────────────────────────────────
     get_results = get_batch
