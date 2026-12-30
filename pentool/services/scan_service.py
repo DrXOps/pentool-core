@@ -143,9 +143,10 @@ class ScanService(BaseService):
         # Reachability of the explicit targets observed during the last run (B2):
         # "" when every probed target answered (or none was probed),
         # "target_unreachable" when every probed target failed to answer.
+        # Per-target probe status: "ok" / "failed" / "skipped" / "unknown".
         self.target_status: str = ""
         self.unreachable_targets: list[str] = []
-        self._target_probe: dict[str, bool] = {}
+        self._target_probe: dict[str, str] = {}
 
     def request_stop(self) -> None:
         with self._stop_lock:
@@ -390,13 +391,17 @@ class ScanService(BaseService):
                 continue
             seen_urls.add(url)
             if is_session_destructive_url(url) or is_auth_entry_url(url):
+                self._target_probe[url] = "skipped"
                 continue
             if not self._is_useful_endpoint(url):
+                self._target_probe[url] = "skipped"
                 continue
+            probed = False
             try:
                 req = ParsedRequest(method="GET", url=url, headers=dict(auth_headers or {}), body="")
+                probed = True
                 resp = await http_client.send(req)
-                self._target_probe[url] = int(getattr(resp, "status", 0) or 0) > 0
+                self._target_probe[url] = "ok" if int(getattr(resp, "status", 0) or 0) > 0 else "failed"
                 body = getattr(resp, "body", "") or ""
                 if not body or "<form" not in body.lower():
                     continue
@@ -428,22 +433,31 @@ class ScanService(BaseService):
                         continue
                     forms.append(SpiderForm(action=action, method="POST", fields=fields))
             except Exception as exc:
-                self._target_probe[url] = False
+                # Only a failure before the response was observed counts as a
+                # failed probe; a post-response error (e.g. a malformed form
+                # action) must not downgrade a reachable target.
+                self._target_probe.setdefault(url, "failed" if probed else "unknown")
                 logger.debug("ScanService: form extraction skipped for %s: %s", url, exc)
         return self._merge_forms([], forms)
 
     def _finalize_target_status(self, config: ScanConfig) -> None:
         """Derive the explicit target status of the run (B2).
 
-        Only targets we actually probed (the form-extraction GETs) count. If at
-        least one explicit target was probed and none answered, the run status is
-        ``target_unreachable``; otherwise it stays empty so a normal scan (or a
-        partial outage of a secondary page) is not mislabelled.
+        Per-target probe status is ``ok`` / ``failed`` / ``skipped`` /
+        ``unknown``. ``target_unreachable`` is set only when every explicit
+        target was actually probed and every probe failed; skipped or never
+        probed targets do not count as failed (and a skipped-only target list
+        is not reported as unreachable).
         """
-        targets = [str(u) for u in (getattr(config, "targets", None) or []) if u]
-        observed = {u: self._target_probe[u] for u in targets if u in self._target_probe}
-        failed = [u for u, reachable in observed.items() if not reachable]
-        if observed and len(failed) == len(observed):
+        targets = self._dedupe_urls([str(u) for u in (getattr(config, "targets", None) or []) if u])
+        if not targets:
+            self.target_status = ""
+            self.unreachable_targets = []
+            return
+        statuses = [self._target_probe.get(u, "unknown") for u in targets]
+        probed = [s for s in statuses if s in ("ok", "failed")]
+        failed = [u for u in targets if self._target_probe.get(u, "unknown") == "failed"]
+        if probed and all(s == "failed" for s in statuses):
             self.target_status = "target_unreachable"
             self.unreachable_targets = failed
         else:
@@ -989,7 +1003,15 @@ class ScanService(BaseService):
         if not self._scope_rules:
             self._scope_rules = list({(urlparse(u).netloc or "").lower() for u in config.targets} - {""})
         try:
-            form_urls = self._dedupe_urls(list(config.targets or []) + list(all_scan_targets or []))[:80]
+            explicit_targets = self._dedupe_urls(list(config.targets or []))
+            explicit_set = set(explicit_targets)
+            extra_targets = [
+                u for u in self._dedupe_urls(list(all_scan_targets or [])) if u not in explicit_set
+            ]
+            extra_budget = max(0, 80 - len(explicit_targets))
+            # Every explicit target must be probed for B2 status accuracy, even
+            # when the target list is longer than the form-extraction budget.
+            form_urls = explicit_targets + extra_targets[:extra_budget]
             fetched_forms = await self._extract_forms_from_targets(config, form_urls, auth_headers, http_client)
             forms_to_use = self._merge_forms(list(post_forms or []), fetched_forms)
             all_reqs: list = []
