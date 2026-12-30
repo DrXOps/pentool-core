@@ -510,12 +510,15 @@ class ScanService(BaseService):
             for base_url in config.targets:
                 if self._stop_requested:
                     break
+                force_fresh_crawl = False
                 if getattr(config, "reuse_sitemap", True):
                     reused, reused_forms = await self._sitemap_targets_for(config, base_url)
                     if any(urlparse(url).path not in ("", "/") for url in reused):
-                        if await self._sitemap_reuse_is_trusted(config, base_url, reused_forms):
+                        trusted, reason = await self._sitemap_reuse_decision(config, base_url, reused, reused_forms)
+                        if trusted:
                             self._log(
-                                f"[dim]SiteMap: reusing {len(reused)} URL(s), {len(reused_forms)} POST form(s) for {base_url}[/dim]"
+                                f"[dim]SiteMap: reusing {len(reused)} URL(s), {len(reused_forms)} POST form(s) "
+                                f"for {base_url} (reason: {reason})[/dim]"
                             )
                             self._send_reused_to_target(base_url, reused)
                             for url in reused:
@@ -531,30 +534,46 @@ class ScanService(BaseService):
                             continue
                         # W6 B3: a spider-only SiteMap without POST forms is a
                         # stale/partial URL list, not evidence of a completed
-                        # crawl. Do not cut the rescanned project down to it:
-                        # fall through to the cache/fresh-crawl branches.
+                        # crawl. Do not cut the rescanned project down to it,
+                        # and do not let a warm in-memory/DB crawl cache serve
+                        # the same stale crawl: force a genuine fresh crawl.
+                        force_fresh_crawl = True
                         self._log(
                             f"[dim]SiteMap: {len(reused)} URL(s), {len(reused_forms)} POST form(s) "
-                            f"for {base_url} without crawl evidence; running fresh crawl[/dim]"
+                            f"for {base_url} without crawl evidence ({reason}); running fresh crawl[/dim]"
                         )
-                cached = SpiderAPI.get_cached_result(base_url)
-                if cached is not None and cached.pages:
+                if force_fresh_crawl:
                     self._log(
-                        f"[dim]Spider: using cached crawl from Target "
-                        f"({len(cached.pages)} pages, {len(cached.forms)} forms)[/dim]"
+                        f"[dim]Spider: ignoring cached crawl for {base_url} — SiteMap reuse rejected; "
+                        f"forcing fresh crawl (use_cache=False)[/dim]"
                     )
-                    self._append_result_targets(cached, base_url, all_scan_targets, all_forms)
-                    continue
-                if SpiderAPI.has_cached_result(base_url):
-                    cached_pages = SpiderAPI.get_cached_pages(base_url)
-                    self._log(f"[dim]Spider: using cached pages from Target crawl ({len(cached_pages)} pages)[/dim]")
-                    for page_url in cached_pages:
-                        if not url_in_scope(page_url, self._scope_rules):
-                            self._scope_skipped += 1
-                            continue
-                        add_target(page_url)
-                    continue
-                await self._crawl_target(base_url, config, all_scan_targets, all_forms)
+                else:
+                    cached = SpiderAPI.get_cached_result(base_url)
+                    if cached is not None and cached.pages:
+                        self._log(
+                            f"[dim]Spider: using cached crawl from Target "
+                            f"({len(cached.pages)} pages, {len(cached.forms)} forms)[/dim]"
+                        )
+                        self._append_result_targets(cached, base_url, all_scan_targets, all_forms)
+                        continue
+                    if SpiderAPI.has_cached_result(base_url):
+                        cached_pages = SpiderAPI.get_cached_pages(base_url)
+                        self._log(
+                            f"[dim]Spider: using cached pages from Target crawl ({len(cached_pages)} pages)[/dim]"
+                        )
+                        for page_url in cached_pages:
+                            if not url_in_scope(page_url, self._scope_rules):
+                                self._scope_skipped += 1
+                                continue
+                            add_target(page_url)
+                        continue
+                await self._crawl_target(
+                    base_url,
+                    config,
+                    all_scan_targets,
+                    all_forms,
+                    use_cache=not force_fresh_crawl,
+                )
 
         return all_scan_targets, all_forms
 
@@ -626,20 +645,28 @@ class ScanService(BaseService):
             logger.warning("ScanService: project SiteMap not read for %s", base_url, exc_info=True)
             return [], []
 
-    async def _sitemap_reuse_is_trusted(self, config: ScanConfig, base_url: str, reused_forms: list) -> bool:
-        """Whether the project SiteMap is evidence enough to skip the fresh crawl (W6 B3).
+    async def _sitemap_reuse_decision(
+        self,
+        config: ScanConfig,
+        base_url: str,
+        reused: list[str],
+        reused_forms: list,
+    ) -> tuple[bool, str]:
+        """Decide whether a project SiteMap may replace the fresh crawl (W6 B3).
 
-        Reuse stays valid for a SiteMap that carries POST forms or endpoints
-        discovered outside the spider (Recon/proxy/manual/JS). A SiteMap whose
-        nodes all came from a spider and has no POST forms can be a stale,
-        truncated list from an earlier run; reusing it would cut the rescan down
-        to those few URLs, so the caller falls through to a fresh crawl.
+        Returns ``(trusted, reason)``. Reuse is trusted only with real
+        discovery evidence: POST forms, or every contributing node (the nodes
+        whose URLs are in ``reused``) discovered outside the spider
+        (Recon/proxy/manual/legacy). Spider-only nodes and internal stamps
+        such as ``scanner`` are not crawl evidence: a SiteMap with any
+        contributing spider node can be a stale, truncated list from an earlier
+        run, so the caller falls through to a genuine fresh crawl.
         """
         if reused_forms:
-            return True
+            return True, "post_forms"
         db_path = getattr(config, "db_path", "") or ""
         if not db_path:
-            return True
+            return True, "no_db_context"
         try:
             from pentool.api.target_api import TargetAPI
             from pentool.utils.scope_rules import url_authority
@@ -649,13 +676,16 @@ class ScanService(BaseService):
             target_authority = url_authority(base_url)
             hostname = (parsed.hostname or "").lower()
             if not hostname:
-                return True
+                return True, "no_db_context"
+            reused_set = set(reused)
+            internal_sources = {"scanner"}
             api = TargetAPI(db_path=db_path)
             try:
                 await api.load()
                 tree = api.get_tree()
             finally:
                 await api.close()
+            sources: list[str] = []
             for host, nodes in tree.items():
                 key = str(host).lower()
                 try:
@@ -665,13 +695,24 @@ class ScanService(BaseService):
                 if key_authority != target_authority:
                     continue
                 for node in nodes:
-                    source = str(getattr(node, "source", "") or "").lower()
-                    if source != "spider":
-                        return True
-            return False
+                    path = getattr(node, "path", "/") or "/"
+                    base = f"{scheme}://{host}{path}"
+                    node_urls = [base] + [f"{base}?{q}" for q in (getattr(node, "queries", None) or [])]
+                    if not any(url in reused_set for url in node_urls):
+                        continue
+                    source = str(getattr(node, "source", "") or "").strip().lower()
+                    if source in internal_sources:
+                        continue
+                    if source == "spider":
+                        return False, "spider_source"
+                    sources.append(source)
+            if not sources:
+                return False, "internal_stamp_only"
+            labels = sorted({source or "manual" for source in sources})
+            return True, "non_spider_source:" + ",".join(labels)
         except Exception:
             logger.warning("ScanService: project SiteMap reuse check failed for %s", base_url, exc_info=True)
-            return False
+            return False, "sitemap_check_failed"
 
     def _send_reused_to_target(self, base_url: str, urls: list[str]) -> None:
         for url in urls:
@@ -1413,6 +1454,8 @@ class ScanService(BaseService):
         config: ScanConfig,
         all_scan_targets: list[str],
         all_forms: list,
+        *,
+        use_cache: bool = True,
     ) -> None:
         if self._spider is None:
             logger.debug("ScanService._crawl_target: no spider configured; skipping crawl for %s", base_url)
@@ -1433,7 +1476,7 @@ class ScanService(BaseService):
                 base_url,
                 extra_headers=auth_headers,
                 db_path=config.db_path,
-                use_cache=True,
+                use_cache=use_cache,
             )
             if not hasattr(result, "pages"):
                 logger.warning(
