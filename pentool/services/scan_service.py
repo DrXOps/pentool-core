@@ -140,6 +140,12 @@ class ScanService(BaseService):
         self.stop_reason: str | None = None
         self._session_verified: bool | None = None
         self._stop_reason: str | None = None
+        # Reachability of the explicit targets observed during the last run (B2):
+        # "" when every probed target answered (or none was probed),
+        # "target_unreachable" when every probed target failed to answer.
+        self.target_status: str = ""
+        self.unreachable_targets: list[str] = []
+        self._target_probe: dict[str, bool] = {}
 
     def request_stop(self) -> None:
         with self._stop_lock:
@@ -170,6 +176,9 @@ class ScanService(BaseService):
         self.stop_reason = None
         self._session_verified = None
         self._stop_reason = None
+        self.target_status = ""
+        self.unreachable_targets = []
+        self._target_probe = {}
         try:
             if stop_before_run:
                 self._log("[yellow]STOP[/yellow] Scan stopped before start.")
@@ -225,6 +234,7 @@ class ScanService(BaseService):
                 self._auth_headers,
                 post_forms=all_forms,
             )
+            self._finalize_target_status(config)
 
             self._emit(
                 ScanFinished(
@@ -386,6 +396,7 @@ class ScanService(BaseService):
             try:
                 req = ParsedRequest(method="GET", url=url, headers=dict(auth_headers or {}), body="")
                 resp = await http_client.send(req)
+                self._target_probe[url] = int(getattr(resp, "status", 0) or 0) > 0
                 body = getattr(resp, "body", "") or ""
                 if not body or "<form" not in body.lower():
                     continue
@@ -417,8 +428,27 @@ class ScanService(BaseService):
                         continue
                     forms.append(SpiderForm(action=action, method="POST", fields=fields))
             except Exception as exc:
+                self._target_probe[url] = False
                 logger.debug("ScanService: form extraction skipped for %s: %s", url, exc)
         return self._merge_forms([], forms)
+
+    def _finalize_target_status(self, config: ScanConfig) -> None:
+        """Derive the explicit target status of the run (B2).
+
+        Only targets we actually probed (the form-extraction GETs) count. If at
+        least one explicit target was probed and none answered, the run status is
+        ``target_unreachable``; otherwise it stays empty so a normal scan (or a
+        partial outage of a secondary page) is not mislabelled.
+        """
+        targets = [str(u) for u in (getattr(config, "targets", None) or []) if u]
+        observed = {u: self._target_probe[u] for u in targets if u in self._target_probe}
+        failed = [u for u, reachable in observed.items() if not reachable]
+        if observed and len(failed) == len(observed):
+            self.target_status = "target_unreachable"
+            self.unreachable_targets = failed
+        else:
+            self.target_status = ""
+            self.unreachable_targets = []
 
     async def _collect_targets(self, config: ScanConfig) -> tuple[list[str], list]:
         all_scan_targets: list[str] = []
@@ -1140,6 +1170,14 @@ class ScanService(BaseService):
             conn = await pending
             try:
                 conn.row_factory = aiosqlite.Row
+                # A fresh project DB has no `requests` table yet (B6): check the
+                # schema first and return [] silently instead of raising a
+                # traceback through the broad handler below.
+                async with conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests' LIMIT 1"
+                ) as table_cur:
+                    if await table_cur.fetchone() is None:
+                        return []
                 async with conn.execute(
                     "SELECT method, url, request_headers, request_body, request_body_ref"
                     " FROM requests ORDER BY id DESC LIMIT ?",
