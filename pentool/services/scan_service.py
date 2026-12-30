@@ -60,7 +60,7 @@ def _scannable_filters():
     """Return the (is_scannable_url, path_template) pair used for seed filtering."""
     try:
         from pentool.modules.scanner.helpers import is_scannable_url, path_template
-    except ModuleNotFoundError:
+    except ImportError:
 
         def is_scannable_url(u: str) -> bool:
             low = urlparse(u).path.lower()
@@ -1130,6 +1130,7 @@ class ScanService(BaseService):
 
             if not Path(db_path).is_file():
                 return []
+            is_scannable_url, path_template = _scannable_filters()
             import aiosqlite
 
             from pentool.utils.aiosql_daemon import make_aiosqlite_daemon
@@ -1152,7 +1153,6 @@ class ScanService(BaseService):
             return []
         import json as _json
 
-        is_scannable_url, path_template = _scannable_filters()
         scope_urls = list(config.targets or []) + list(all_scan_targets or [])
         rules = self._scope_rules or list({(urlparse(u).netloc or "").lower() for u in scope_urls} - {""})
         seeds: list = []

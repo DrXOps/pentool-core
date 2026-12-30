@@ -354,6 +354,26 @@ _JS_VERB_NAMES = {
     "head": "HEAD",
     "options": "OPTIONS",
 }
+# Only these callee objects are HTTP clients; `cache.delete(...)` etc. are not.
+_JS_HTTP_CLIENTS = frozenset(
+    {
+        "axios",
+        "$",
+        "jquery",
+        "http",
+        "$http",
+        "request",
+        "client",
+        "api",
+        "fetcher",
+        "httpclient",
+        "apiclient",
+        "axiosinstance",
+        "httpservice",
+        "httprequest",
+        "$resource",
+    }
+)
 _JS_XHR_METHOD = re.compile(
     r"^\(\s*[\"'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"'`]\s*,",
     re.IGNORECASE,
@@ -479,19 +499,59 @@ def _js_enclosing_call(text: str, pos: int, lookback: int = 500, lookahead: int 
     return -1, -1
 
 
+def _js_top_level_text(args: str) -> str:
+    """Mask nested call arguments (paren depth > 1), preserving length/indices."""
+    out = list(args)
+    depth = 0
+    quote = ""
+    escape = False
+    for idx, ch in enumerate(args):
+        if quote:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = ""
+            if depth > 1:
+                out[idx] = " "
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            if depth > 1:
+                out[idx] = " "
+            continue
+        if ch == "(":
+            depth += 1
+            if depth > 2:
+                out[idx] = " "
+            continue
+        if ch == ")":
+            if depth > 2:
+                out[idx] = " "
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth > 1:
+            out[idx] = " "
+    return "".join(out)
+
+
 def _js_meta_in_call(args: str, callee: str, url_pos: int, url_len: int) -> tuple[str, str, dict]:
-    """Extract metadata from a single call's ``args`` (including parens) and callee."""
+    """Extract metadata from a single call's depth-1 ``args`` (including parens) and callee."""
     parts = [part for part in re.sub(r"\s+", "", callee).lower().split(".") if part]
     last = parts[-1] if parts else ""
+    verb_call = len(parts) >= 2 and last in _JS_VERB_NAMES and parts[-2] in _JS_HTTP_CLIENTS
+    top = _js_top_level_text(args)
     method = ""
-    if len(parts) >= 2 and last in _JS_VERB_NAMES:
+    if verb_call:
         method = _JS_VERB_NAMES[last]
     elif last == "open":
-        match = _JS_XHR_METHOD.search(args)
+        match = _JS_XHR_METHOD.search(top)
         if match:
             method = match.group(1).upper()
     if not method:
-        match = _JS_METHOD_PROP.search(args)
+        match = _JS_METHOD_PROP.search(top)
         if match:
             method = match.group(1).upper()
     if not method:
@@ -500,16 +560,16 @@ def _js_meta_in_call(args: str, callee: str, url_pos: int, url_len: int) -> tupl
         return "GET", "", {}
     headers: dict = {}
     body = ""
-    ct_match = _JS_CONTENT_TYPE.search(args)
+    ct_match = _JS_CONTENT_TYPE.search(top)
     if ct_match:
         headers["Content-Type"] = ct_match.group(1)
-    stringify = _JS_BODY_STRINGIFY.search(args)
+    stringify = _JS_BODY_STRINGIFY.search(top)
     if stringify:
         body = _js_object_to_json(_js_braced(args, args.find("{", stringify.end() - 1)))
         if body and "Content-Type" not in headers:
             headers["Content-Type"] = "application/json"
     if not body:
-        literal = _JS_BODY_LITERAL.search(args)
+        literal = _JS_BODY_LITERAL.search(top)
         if literal:
             raw = literal.group(2)
             if raw:
@@ -518,14 +578,14 @@ def _js_meta_in_call(args: str, callee: str, url_pos: int, url_len: int) -> tupl
                     ctype = "application/x-www-form-urlencoded" if "=" in raw and " " not in raw else "text/plain"
                     headers["Content-Type"] = ctype
     if not body:
-        obj = _JS_DATA_OBJECT.search(args)
+        obj = _JS_DATA_OBJECT.search(top)
         if obj:
             body = _js_object_to_json(_js_braced(args, obj.end() - 1))
             if body and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
-    if not body and len(parts) >= 2 and last in _JS_VERB_NAMES:
+    if not body and verb_call:
         # axios.post(url, {...}) / $.post(url, {...}) — data object after the URL.
-        after = args[url_pos + url_len :]
+        after = top[url_pos + url_len :]
         second = _JS_SECOND_ARG_OBJECT.search(after[:200])
         if second:
             body = _js_object_to_json(_js_braced(args, url_pos + url_len + second.end() - 1))
