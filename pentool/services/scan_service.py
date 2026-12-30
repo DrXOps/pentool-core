@@ -559,11 +559,11 @@ class ScanService(BaseService):
             return [], []
         try:
             from pentool.api.target_api import TargetAPI
-            from pentool.utils.urls import host_of
+            from pentool.utils.scope_rules import url_authority
 
             parsed = urlparse(base_url)
             scheme = parsed.scheme or "https"
-            authority = (parsed.netloc or "").lower()
+            target_authority = url_authority(base_url)
             hostname = (parsed.hostname or "").lower()
             if not hostname:
                 return [], []
@@ -578,7 +578,14 @@ class ScanService(BaseService):
             seen_actions: set[str] = set()
             for host, nodes in tree.items():
                 key = str(host).lower()
-                if key != authority and host_of(f"{scheme}://{key}") != hostname:
+                # Reuse only the SiteMap of this exact authority (host:port):
+                # paths recorded for another port are a different target/run
+                # and must not leak into this scan's seeds (B1).
+                try:
+                    key_authority = url_authority(f"{scheme}://{key}")
+                except ValueError:
+                    key_authority = ("", None)
+                if key_authority != target_authority:
                     self._scope_skipped += 1
                     continue
                 for node in nodes:
@@ -1119,6 +1126,11 @@ class ScanService(BaseService):
                 f.scan_tab_uid = config.scan_tab_uid
                 f.scan_session_id = config.scan_session_id
             all_findings = list({id(f): f for f in findings + active_findings}.values())
+            # B1: identical findings (type/url/parameter/payload) are reported once,
+            # so the console count and the persisted/report rows agree.
+            from pentool.utils.finding_dedup import dedupe_findings
+
+            all_findings = dedupe_findings(all_findings)
         finally:
             await http_client.close()
 
