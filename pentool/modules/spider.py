@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from concurrent.futures import ProcessPoolExecutor
@@ -337,6 +338,180 @@ class SpiderResult:
             "errors_count": len(self.errors),
             "total_requests": self.total_requests,
         }
+
+
+# ── JS request metadata (method / body template / content-type) ───────────────
+# Static analysis only: recognises the common request shapes (fetch, axios,
+# XHR.open, jQuery) so a JS-discovered endpoint keeps the method/body it is
+# actually called with instead of being forced to GET.
+
+_JS_VERB_CALL = re.compile(
+    r"(?:axios|http|client|api|request|fetcher)\s*\.\s*"
+    r"(get|post|put|patch|delete|head|options)\s*\(\s*[\"'`]([^\"'`]+)[\"'`]",
+    re.IGNORECASE,
+)
+_JS_JQUERY_CALL = re.compile(
+    r"\$\.(get|post|getJSON|ajax)\s*\(\s*[\"'`]([^\"'`]+)[\"'`]",
+    re.IGNORECASE,
+)
+_JS_XHR_OPEN = re.compile(
+    r"\.open\s*\(\s*[\"'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"'`]\s*,\s*[\"'`]([^\"'`]+)[\"'`]",
+    re.IGNORECASE,
+)
+_JS_METHOD_PROP = re.compile(
+    r"\b(?:method|type)\s*:\s*[\"'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"'`]",
+    re.IGNORECASE,
+)
+_JS_CONTENT_TYPE = re.compile(
+    r"[\"']?content-type[\"']?\s*:\s*[\"'`]([^\"'`]+)[\"'`]",
+    re.IGNORECASE,
+)
+_JS_BODY_STRINGIFY = re.compile(r"\bbody\s*:\s*JSON\.stringify\s*\(", re.IGNORECASE)
+_JS_BODY_LITERAL = re.compile(r"\bbody\s*:\s*([\"'`])(.*?)\1", re.DOTALL)
+_JS_DATA_OBJECT = re.compile(r"\b(?:body|data)\s*:\s*\{", re.IGNORECASE)
+_JS_SECOND_ARG_OBJECT = re.compile(r",\s*\{", re.DOTALL)
+
+
+def _js_braced(text: str, start: int) -> str:
+    """Balanced ``{...}`` slice starting at ``start`` (quote/escape aware)."""
+    if start < 0 or start >= len(text) or text[start] != "{":
+        return ""
+    depth = 0
+    quote = ""
+    escape = False
+    for idx in range(start, min(len(text), start + 2000)):
+        ch = text[idx]
+        if quote:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return ""
+
+
+def _js_object_to_json(raw: str) -> str:
+    """Best-effort JS object literal -> compact JSON string ('' if unparseable)."""
+    if not raw:
+        return ""
+    candidates: list[str] = []
+    try:
+        json.loads(raw)
+        candidates.append(raw)
+    except (TypeError, ValueError):
+        pass
+    # Quote bare object keys and normalise single-quoted strings.
+    fixed = re.sub(r"([{,]\s*)([A-Za-z_$][\w$]*)(\s*:)", r'\1"\2"\3', raw)
+    if "'" in fixed:
+        fixed = re.sub(r"'((?:[^'\\]|\\.)*)'", lambda m: '"' + m.group(1).replace('"', '\\"') + '"', fixed)
+    candidates.append(fixed)
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed:
+            return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    return ""
+
+
+def _js_request_meta(text: str, full_url: str) -> tuple[str, str, dict]:
+    """Best-effort ``(method, body, headers)`` for a JS request to ``full_url``."""
+    if not text or not full_url:
+        return "GET", "", {}
+    parsed = urlparse(full_url)
+    candidates = [full_url]
+    path = parsed.path or ""
+    if path and path != "/":
+        suffix = path + (f"?{parsed.query}" if parsed.query else "")
+        candidates.extend([suffix, path.lstrip("/")])
+    pos = -1
+    matched = ""
+    for candidate in candidates:
+        if candidate and candidate in text:
+            pos = text.find(candidate)
+            matched = candidate
+            break
+    if pos < 0:
+        return "GET", "", {}
+    win_start = max(0, pos - 150)
+    window = text[win_start : min(len(text), pos + 400)]
+    url_pos = pos - win_start
+    url_end = url_pos + len(matched)
+
+    def _near(match: re.Match) -> bool:
+        return match.start(2) <= url_end and match.end(2) >= url_pos - 5
+
+    method = ""
+    verb = ""
+    for pattern in (_JS_VERB_CALL, _JS_JQUERY_CALL):
+        for match in pattern.finditer(window):
+            if _near(match):
+                verb = match.group(1).lower()
+                method = "" if verb in ("ajax", "getjson") else verb.upper()
+                break
+        if verb:
+            break
+    if not method:
+        for match in _JS_XHR_OPEN.finditer(window):
+            if _near(match):
+                method = match.group(1).upper()
+                break
+    if not method:
+        match = _JS_METHOD_PROP.search(window)
+        if match:
+            method = match.group(1).upper()
+    if not method:
+        method = "GET"
+    if method == "GET":
+        return "GET", "", {}
+
+    headers: dict = {}
+    body = ""
+    ct_match = _JS_CONTENT_TYPE.search(window)
+    if ct_match:
+        headers["Content-Type"] = ct_match.group(1)
+    stringify = _JS_BODY_STRINGIFY.search(window)
+    if stringify:
+        body = _js_object_to_json(_js_braced(window, window.find("{", stringify.end() - 1)))
+        if body and "Content-Type" not in headers:
+            headers["Content-Type"] = "application/json"
+    if not body:
+        literal = _JS_BODY_LITERAL.search(window)
+        if literal:
+            raw = literal.group(2)
+            if raw:
+                body = raw
+                if "Content-Type" not in headers:
+                    ctype = "application/x-www-form-urlencoded" if "=" in raw and " " not in raw else "text/plain"
+                    headers["Content-Type"] = ctype
+    if not body:
+        obj = _JS_DATA_OBJECT.search(window)
+        if obj:
+            body = _js_object_to_json(_js_braced(window, obj.end() - 1))
+            if body and "Content-Type" not in headers:
+                headers["Content-Type"] = "application/json"
+    if not body and verb:
+        # axios.post(url, {...}) / $.post(url, {...}) — data object after the URL.
+        after = window[url_end : url_end + 200]
+        second = _JS_SECOND_ARG_OBJECT.search(after)
+        if second:
+            brace_at = url_end + second.end() - 1
+            body = _js_object_to_json(_js_braced(window, brace_at))
+            if body and "Content-Type" not in headers:
+                headers["Content-Type"] = "application/json"
+    return method, body, headers
 
 
 class AsyncSpider:
@@ -966,12 +1141,15 @@ class AsyncSpider:
         endpoints: list[SpiderEndpoint] = []
         for full_url in js_endpoint_urls(js_content, js_url):
             params = list(parse_qs(urlparse(full_url).query).keys())
+            method, body, headers = _js_request_meta(js_content, full_url)
             endpoints.append(
                 SpiderEndpoint(
                     url=full_url,
                     source="js",
-                    method="GET",
+                    method=method,
                     params=params,
+                    body=body,
+                    headers=headers,
                 )
             )
         return endpoints

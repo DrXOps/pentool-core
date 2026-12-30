@@ -112,6 +112,8 @@ class ScanService(BaseService):
         self._auth_headers: dict = {}
         self._scope_rules: list[str] = []
         self._scope_skipped = 0
+        # Endpoint-derived seeds collected during crawl (method/body/headers kept).
+        self._endpoint_seed_requests: list = []
         # Last active-scan stats (from ScannerAPI.get_scan_stats() and/or stats_path JSON).
         self.scan_stats: dict = {}
         self.last_scan_stats: dict = {}
@@ -403,6 +405,7 @@ class ScanService(BaseService):
     async def _collect_targets(self, config: ScanConfig) -> tuple[list[str], list]:
         all_scan_targets: list[str] = []
         all_forms: list = []
+        self._endpoint_seed_requests = []
         if not self._scope_rules:
             self._scope_rules = list({(urlparse(u).netloc or "").lower() for u in config.targets} - {""})
         if self._stop_requested:
@@ -920,8 +923,25 @@ class ScanService(BaseService):
             form_urls = self._dedupe_urls(list(config.targets or []) + list(all_scan_targets or []))[:80]
             fetched_forms = await self._extract_forms_from_targets(config, form_urls, auth_headers, http_client)
             forms_to_use = self._merge_forms(list(post_forms or []), fetched_forms)
+            all_reqs: list = []
+            seen_seed_keys: set[tuple] = set()
+
+            def seed_key(request) -> tuple:
+                return (
+                    str(getattr(request, "method", "GET") or "GET").upper(),
+                    str(getattr(request, "url", "") or ""),
+                    str(getattr(request, "body", "") or ""),
+                )
+
+            def add_seed(request) -> None:
+                key = seed_key(request)
+                if key in seen_seed_keys:
+                    return
+                seen_seed_keys.add(key)
+                all_reqs.append(request)
+
+            effective_seeds: list = []
             if config.seed_requests:
-                effective_seeds = []
                 for seed_req in config.seed_requests:
                     if is_session_destructive_url(seed_req.url):
                         self._log(f"[yellow]AUTH[/yellow] skip session-destructive seed {seed_req.url}")
@@ -929,22 +949,31 @@ class ScanService(BaseService):
                     self._strip_empty_seed_auth_headers(seed_req)
                     self._inject_auth_headers(seed_req, auth_headers)
                     effective_seeds.append(seed_req)
-                crawled_reqs = [
+                    add_seed(seed_req)
+            explicit_seed_urls = {str(getattr(sr, "url", "")) for sr in effective_seeds}
+            for url in all_scan_targets:
+                if url in explicit_seed_urls:
+                    continue
+                add_seed(
                     ParsedRequest(
                         method="GET",
                         url=url,
                         headers=dict(auth_headers),
                         body="",
                     )
-                    for url in all_scan_targets
-                    if not any(sr.url == url for sr in effective_seeds)
-                ]
-                all_reqs = effective_seeds + crawled_reqs
-            else:
-                all_reqs = [
-                    ParsedRequest(method="GET", url=url, headers=dict(auth_headers), body="")
-                    for url in all_scan_targets
-                ]
+                )
+            for seed_req in list(getattr(self, "_endpoint_seed_requests", []) or []):
+                if is_session_destructive_url(seed_req.url):
+                    continue
+                self._strip_empty_seed_auth_headers(seed_req)
+                self._inject_auth_headers(seed_req, auth_headers)
+                add_seed(seed_req)
+            for seed_req in await self._load_proxy_history_seeds(config, all_scan_targets):
+                if is_session_destructive_url(seed_req.url):
+                    continue
+                self._strip_empty_seed_auth_headers(seed_req)
+                self._inject_auth_headers(seed_req, auth_headers)
+                add_seed(seed_req)
             _form_reqs: list = []
             for form in forms_to_use:
                 try:
@@ -967,8 +996,8 @@ class ScanService(BaseService):
                 except Exception:
                     logger.debug("ScanService: POST form skipped (bad form data)", exc_info=True)
                     continue
-            if _form_reqs:
-                all_reqs = all_reqs + _form_reqs
+            for form_req in _form_reqs:
+                add_seed(form_req)
             self._log(f"[bold green]SCAN[/bold green] Running active checks on [bold]{len(all_reqs)}[/bold] requests…")
             logger.info(
                 "ACTIVE_SCAN: targets=%d reqs=%d checks=%s threads=%d delay=%.2fs max_rps=%.1f resume=%s",
@@ -1020,6 +1049,77 @@ class ScanService(BaseService):
         await self._collect_scan_stats(config)
         return all_findings
 
+    @staticmethod
+    def _is_seedable_url(url: str) -> bool:
+        """True for an absolute, non-templated http(s) URL safe to seed (not logout)."""
+        if not url or "{" in url or "}" in url:
+            return False
+        try:
+            parsed = urlparse(url)
+        except Exception:
+            return False
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if (parsed.path or "").startswith("//"):
+            return False
+        return not is_session_destructive_url(url)
+
+    async def _load_proxy_history_seeds(self, config: ScanConfig, all_scan_targets: list[str] | None = None) -> list:
+        """Proxy-journal requests of the current project as active-scan seeds (I3).
+
+        The journal lives in the project DB ``requests`` table (HttpStorage).
+        Only in-scope http(s) requests are returned; the caller applies the
+        (method, url, body) dedup and auth-header merge.
+        """
+        db_path = str(getattr(config, "db_path", "") or "")
+        if not db_path:
+            return []
+        try:
+            from pathlib import Path
+
+            if not Path(db_path).is_file():
+                return []
+            from pentool.storage.http_storage import HttpStorage
+
+            storage = HttpStorage()
+            try:
+                await storage.init_db(db_path)
+                rows = await storage.export_all_requests()
+            finally:
+                await storage.close()
+        except Exception:
+            logger.debug("ScanService: proxy history unavailable for %s", db_path, exc_info=True)
+            return []
+        scope_urls = list(config.targets or []) + list(all_scan_targets or [])
+        rules = self._scope_rules or list({(urlparse(u).netloc or "").lower() for u in scope_urls} - {""})
+        seeds: list = []
+        for row in rows or []:
+            try:
+                url = str(row.get("url") or "")
+                if not url.startswith(("http://", "https://")):
+                    continue
+                if not url_in_scope(url, rules):
+                    continue
+                method = str(row.get("method") or "GET").upper() or "GET"
+                headers = row.get("request_headers") or {}
+                if not isinstance(headers, dict):
+                    headers = {}
+                body = row.get("request_body") or ""
+                if not isinstance(body, str):
+                    body = str(body)
+                seeds.append(
+                    ParsedRequest(
+                        method=method,
+                        url=url,
+                        headers={str(k): v for k, v in headers.items()},
+                        body=body,
+                    )
+                )
+            except Exception:
+                logger.debug("ScanService: proxy history row skipped", exc_info=True)
+                continue
+        return seeds
+
     def _append_result_targets(self, result, base_url: str, all_scan_targets: list[str], all_forms: list) -> None:
         scope_rules = self._scope_rules or [(urlparse(base_url).netloc or "").lower()]
         if base_url not in all_scan_targets:
@@ -1058,14 +1158,28 @@ class ScanService(BaseService):
                     all_scan_targets.append(form_url)
                     self._emit(UrlCrawled(url=form_url, base_target=base_url, source="spider"))
         for ep in result.endpoints:
-            if not self._is_useful_endpoint(ep.url):
+            ep_url = str(getattr(ep, "url", "") or "")
+            ep_method = str(getattr(ep, "method", "GET") or "GET").upper()
+            ep_body = str(getattr(ep, "body", "") or "")
+            ep_headers = dict(getattr(ep, "headers", None) or {})
+            explicit_request = ep_method != "GET" or bool(ep_body) or bool(ep_headers)
+            useful = self._is_useful_endpoint(ep_url)
+            if not useful and not (explicit_request and self._is_seedable_url(ep_url)):
+                # Crawl-link filtering (auth entry points like /login) stays, but
+                # an endpoint with an explicit method/body/headers is a concrete
+                # request found in the source (e.g. JS fetch POST /api/login).
                 continue
-            if not url_in_scope(ep.url, scope_rules):
+            if not url_in_scope(ep_url, scope_rules):
                 self._scope_skipped += 1
                 continue
-            if ep.url not in all_scan_targets:
-                all_scan_targets.append(ep.url)
-                self._emit(UrlCrawled(url=ep.url, base_target=base_url, source="spider"))
+            if explicit_request:
+                self._endpoint_seed_requests.append(
+                    ParsedRequest(method=ep_method, url=ep_url, headers=ep_headers, body=ep_body)
+                )
+                continue
+            if ep_url not in all_scan_targets:
+                all_scan_targets.append(ep_url)
+                self._emit(UrlCrawled(url=ep_url, base_target=base_url, source="spider"))
 
     async def _crawl_target(
         self,
