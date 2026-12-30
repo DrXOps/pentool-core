@@ -345,17 +345,17 @@ class SpiderResult:
 # XHR.open, jQuery) so a JS-discovered endpoint keeps the method/body it is
 # actually called with instead of being forced to GET.
 
-_JS_VERB_CALL = re.compile(
-    r"(?:axios|http|client|api|request|fetcher)\s*\.\s*"
-    r"(get|post|put|patch|delete|head|options)\s*\(\s*[\"'`]([^\"'`]+)[\"'`]",
-    re.IGNORECASE,
-)
-_JS_JQUERY_CALL = re.compile(
-    r"\$\.(get|post|getJSON|ajax)\s*\(\s*[\"'`]([^\"'`]+)[\"'`]",
-    re.IGNORECASE,
-)
-_JS_XHR_OPEN = re.compile(
-    r"\.open\s*\(\s*[\"'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"'`]\s*,\s*[\"'`]([^\"'`]+)[\"'`]",
+_JS_VERB_NAMES = {
+    "get": "GET",
+    "post": "POST",
+    "put": "PUT",
+    "patch": "PATCH",
+    "delete": "DELETE",
+    "head": "HEAD",
+    "options": "OPTIONS",
+}
+_JS_XHR_METHOD = re.compile(
+    r"^\(\s*[\"'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"'`]\s*,",
     re.IGNORECASE,
 )
 _JS_METHOD_PROP = re.compile(
@@ -426,69 +426,90 @@ def _js_object_to_json(raw: str) -> str:
     return ""
 
 
-def _js_request_meta(text: str, full_url: str) -> tuple[str, str, dict]:
-    """Best-effort ``(method, body, headers)`` for a JS request to ``full_url``."""
-    if not text or not full_url:
-        return "GET", "", {}
-    parsed = urlparse(full_url)
-    candidates = [full_url]
-    path = parsed.path or ""
-    if path and path != "/":
-        suffix = path + (f"?{parsed.query}" if parsed.query else "")
-        candidates.extend([suffix, path.lstrip("/")])
-    pos = -1
-    matched = ""
-    for candidate in candidates:
-        if candidate and candidate in text:
-            pos = text.find(candidate)
-            matched = candidate
-            break
-    if pos < 0:
-        return "GET", "", {}
-    win_start = max(0, pos - 150)
-    window = text[win_start : min(len(text), pos + 400)]
-    url_pos = pos - win_start
-    url_end = url_pos + len(matched)
+def _js_enclosing_call(text: str, pos: int, lookback: int = 500, lookahead: int = 2000) -> tuple[int, int]:
+    """Return ``(open_paren, close_paren)`` of the call enclosing ``pos`` (-1 if none)."""
+    start = max(0, pos - lookback)
+    end = min(len(text), pos + lookahead)
+    stack: list[int] = []
+    quote = ""
+    escape = False
+    for idx in range(start, min(pos, end)):
+        ch = text[idx]
+        if quote:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            continue
+        if ch == "(":
+            stack.append(idx)
+        elif ch == ")":
+            if stack:
+                stack.pop()
+    if not stack:
+        return -1, -1
+    open_idx = stack[-1]
+    depth = 0
+    quote = ""
+    escape = False
+    for idx in range(open_idx, end):
+        ch = text[idx]
+        if quote:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return open_idx, idx
+    return -1, -1
 
-    def _near(match: re.Match) -> bool:
-        return match.start(2) <= url_end and match.end(2) >= url_pos - 5
 
+def _js_meta_in_call(args: str, callee: str, url_pos: int, url_len: int) -> tuple[str, str, dict]:
+    """Extract metadata from a single call's ``args`` (including parens) and callee."""
+    parts = [part for part in re.sub(r"\s+", "", callee).lower().split(".") if part]
+    last = parts[-1] if parts else ""
     method = ""
-    verb = ""
-    for pattern in (_JS_VERB_CALL, _JS_JQUERY_CALL):
-        for match in pattern.finditer(window):
-            if _near(match):
-                verb = match.group(1).lower()
-                method = "" if verb in ("ajax", "getjson") else verb.upper()
-                break
-        if verb:
-            break
+    if len(parts) >= 2 and last in _JS_VERB_NAMES:
+        method = _JS_VERB_NAMES[last]
+    elif last == "open":
+        match = _JS_XHR_METHOD.search(args)
+        if match:
+            method = match.group(1).upper()
     if not method:
-        for match in _JS_XHR_OPEN.finditer(window):
-            if _near(match):
-                method = match.group(1).upper()
-                break
-    if not method:
-        match = _JS_METHOD_PROP.search(window)
+        match = _JS_METHOD_PROP.search(args)
         if match:
             method = match.group(1).upper()
     if not method:
         method = "GET"
     if method == "GET":
         return "GET", "", {}
-
     headers: dict = {}
     body = ""
-    ct_match = _JS_CONTENT_TYPE.search(window)
+    ct_match = _JS_CONTENT_TYPE.search(args)
     if ct_match:
         headers["Content-Type"] = ct_match.group(1)
-    stringify = _JS_BODY_STRINGIFY.search(window)
+    stringify = _JS_BODY_STRINGIFY.search(args)
     if stringify:
-        body = _js_object_to_json(_js_braced(window, window.find("{", stringify.end() - 1)))
+        body = _js_object_to_json(_js_braced(args, args.find("{", stringify.end() - 1)))
         if body and "Content-Type" not in headers:
             headers["Content-Type"] = "application/json"
     if not body:
-        literal = _JS_BODY_LITERAL.search(window)
+        literal = _JS_BODY_LITERAL.search(args)
         if literal:
             raw = literal.group(2)
             if raw:
@@ -497,21 +518,62 @@ def _js_request_meta(text: str, full_url: str) -> tuple[str, str, dict]:
                     ctype = "application/x-www-form-urlencoded" if "=" in raw and " " not in raw else "text/plain"
                     headers["Content-Type"] = ctype
     if not body:
-        obj = _JS_DATA_OBJECT.search(window)
+        obj = _JS_DATA_OBJECT.search(args)
         if obj:
-            body = _js_object_to_json(_js_braced(window, obj.end() - 1))
+            body = _js_object_to_json(_js_braced(args, obj.end() - 1))
             if body and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
-    if not body and verb:
+    if not body and len(parts) >= 2 and last in _JS_VERB_NAMES:
         # axios.post(url, {...}) / $.post(url, {...}) — data object after the URL.
-        after = window[url_end : url_end + 200]
-        second = _JS_SECOND_ARG_OBJECT.search(after)
+        after = args[url_pos + url_len :]
+        second = _JS_SECOND_ARG_OBJECT.search(after[:200])
         if second:
-            brace_at = url_end + second.end() - 1
-            body = _js_object_to_json(_js_braced(window, brace_at))
+            body = _js_object_to_json(_js_braced(args, url_pos + url_len + second.end() - 1))
             if body and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
     return method, body, headers
+
+
+def _js_request_meta(text: str, full_url: str) -> tuple[str, str, dict]:
+    """Best-effort ``(method, body, headers)`` for a JS request to ``full_url``.
+
+    Only the call that actually contains the URL literal is inspected, so a
+    neighbouring call's method/body cannot leak onto this endpoint; anything
+    not inside a recognised request call stays GET with an empty body.
+    """
+    if not text or not full_url:
+        return "GET", "", {}
+    parsed = urlparse(full_url)
+    candidates = [full_url]
+    path = parsed.path or ""
+    if path and path != "/":
+        suffix = path + (f"?{parsed.query}" if parsed.query else "")
+        candidates.extend([suffix, path.lstrip("/")])
+    fallback: tuple[str, str, dict] | None = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        search_from = 0
+        while True:
+            pos = text.find(candidate, search_from)
+            if pos < 0:
+                break
+            search_from = pos + len(candidate)
+            open_idx, close_idx = _js_enclosing_call(text, pos)
+            if open_idx < 0:
+                continue
+            callee_start = max(0, open_idx - 60)
+            callee_match = re.search(
+                r"([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*$", text[callee_start:open_idx]
+            )
+            callee = callee_match.group(1) if callee_match else ""
+            args = text[open_idx : close_idx + 1]
+            meta = _js_meta_in_call(args, callee, pos - open_idx, len(candidate))
+            if meta[0] != "GET":
+                return meta
+            if fallback is None:
+                fallback = meta
+    return fallback or ("GET", "", {})
 
 
 class AsyncSpider:
