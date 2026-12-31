@@ -323,6 +323,15 @@ class HTTPClient:
         if custom_headers:
             send_headers.update(custom_headers)
 
+        # Body-bearing POSTs default to the same form Content-Type as post().
+        # Requests that carry their own Content-Type (JSON, multipart, ...) win.
+        if (
+            str(request.method or "").upper() == "POST"
+            and request.body
+            and not any(str(key).lower() == "content-type" for key in send_headers)
+        ):
+            send_headers["Content-Type"] = "application/x-www-form-urlencoded"
+
         # Keep the caller's headers before the session-cookie merge: the manual
         # redirect loop re-merges the live jar for each hop URL and must not
         # carry a previously merged Cookie value as an explicit header.

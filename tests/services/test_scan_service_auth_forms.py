@@ -166,6 +166,7 @@ async def test_html_forms_from_target_responses_become_post_seeds(monkeypatch: p
     post = posts[0]
     assert post.url == target
     assert post.headers.get("Cookie") == "PHPSESSID=sess"
+    assert post.headers.get("Content-Type") == "application/x-www-form-urlencoded"
     assert "ip=127.0.0.1" in post.body
     assert "Submit=Submit" in post.body
     assert any(req.method == "GET" and req.url == target for req in scanner.seed_requests)

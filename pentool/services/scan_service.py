@@ -1184,11 +1184,16 @@ class ScanService(BaseService):
                         self._log(f"[dim]FORM[/dim] skip POST {action} (destructive action)")
                         continue
                     body = urlencode([(f.name, f.value or "test") for f in fields])
+                    form_headers = dict(auth_headers)
+                    if not any(str(name).lower() == "content-type" for name in form_headers):
+                        # urlencoded() bodies must declare their form Content-Type:
+                        # servers ignore body-bearing POSTs without it.
+                        form_headers["Content-Type"] = "application/x-www-form-urlencoded"
                     _form_reqs.append(
                         ParsedRequest(
                             method="POST",
                             url=action,
-                            headers=dict(auth_headers),
+                            headers=form_headers,
                             body=body,
                         )
                     )
