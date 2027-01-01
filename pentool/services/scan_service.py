@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import sqlite3
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -70,6 +72,80 @@ def _scannable_filters():
             return urlparse(u).path
 
     return is_scannable_url, path_template
+
+
+_VULN_INSERT_SQL = """
+    INSERT INTO vulnerabilities
+        (type, name, severity, host, url, parameter, payload,
+         evidence, description, cwe, remediation, mitre_attack,
+         request_raw, response_raw, false_positive, timestamp,
+         scan_tab_uid, scan_session_id,
+         ai_confidence, ai_false_positive, ai_narrative, ai_model)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def _persist_finding_now(db_path: str, finding: Any) -> bool:
+    """Persist one finding to the project DB immediately (SCANNER-W11 B2).
+
+    A short-lived sqlite3 connection commits the row while the scan is still
+    running, so an interrupted/killed run keeps the findings found so far.
+    The row shape matches ``ScanEngine.save_findings``. Returns True when the
+    row was written.
+    """
+    if not db_path:
+        return False
+    try:
+        from pentool.modules.scanner.engine import _redact_finding_oast
+
+        _redact_finding_oast(finding)
+    except Exception:
+        logger.debug("ScanService: OAST redaction unavailable for incremental save", exc_info=True)
+    try:
+        conn = sqlite3.connect(db_path, timeout=15)
+    except sqlite3.Error:
+        logger.warning("ScanService: incremental finding save open failed", exc_info=True)
+        return False
+    try:
+        cur = conn.execute(
+            _VULN_INSERT_SQL,
+            (
+                finding.type,
+                finding.name,
+                finding.severity,
+                urlparse(finding.url).netloc or finding.url,
+                finding.url,
+                finding.parameter,
+                finding.payload,
+                finding.evidence,
+                finding.description,
+                finding.cwe,
+                finding.remediation,
+                finding.mitre_attack,
+                finding.request_raw,
+                finding.response_raw,
+                1 if finding.false_positive else 0,
+                finding.timestamp.isoformat(),
+                finding.scan_tab_uid,
+                finding.scan_session_id,
+                float(finding.ai_confidence or 0.0),
+                1 if finding.ai_false_positive else 0,
+                finding.ai_narrative or "",
+                finding.ai_model or "",
+            ),
+        )
+        row_id = cur.lastrowid
+        conn.commit()
+        if row_id:
+            finding.id = str(row_id)
+        return True
+    except sqlite3.Error:
+        logger.warning("ScanService: incremental finding save failed", exc_info=True)
+        with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
+        return False
+    finally:
+        conn.close()
 
 
 @dataclass
@@ -1086,12 +1162,20 @@ class ScanService(BaseService):
         auth_headers = self._sanitize_auth_headers(auth_headers or {})
 
         findings: list[Finding] = []
+        from pentool.utils.finding_dedup import dedupe_findings, finding_key
+
+        persisted_keys: set = set()
 
         def on_finding(f: Finding) -> None:
             if not self._stop_requested:
                 f.scan_tab_uid = config.scan_tab_uid
                 f.scan_session_id = config.scan_session_id
                 findings.append(f)
+                # W11 B2: persist immediately so an interrupted run keeps the
+                # finding; the final save below skips keys already written.
+                key = finding_key(f)
+                if key not in persisted_keys and _persist_finding_now(config.db_path, f):
+                    persisted_keys.add(key)
                 self._emit(FindingDiscovered(finding=f, scan_source="active", source="scanner"))
 
         def on_progress(done: int, total: int) -> None:
@@ -1237,13 +1321,13 @@ class ScanService(BaseService):
             all_findings = list({id(f): f for f in findings + active_findings}.values())
             # B1: identical findings (type/url/parameter/payload) are reported once,
             # so the console count and the persisted/report rows agree.
-            from pentool.utils.finding_dedup import dedupe_findings
-
             all_findings = dedupe_findings(all_findings)
+            remaining = [f for f in all_findings if finding_key(f) not in persisted_keys]
         finally:
             await http_client.close()
 
-        await self._scanner.save_findings(all_findings)
+        await self._scanner.save_findings(remaining)
+        persisted_keys.update(finding_key(f) for f in remaining)
 
         if config.db_path:
             try:
