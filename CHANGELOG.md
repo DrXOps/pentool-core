@@ -4,6 +4,14 @@ All notable changes to `pentool-core` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.3] - 2026-12-29
+
+Scanner waves W1-W11 core changes: POST form seeds carry the form `Content-Type`,
+fresh crawl on rescan with crawl-cache bypass, run-scoped findings and dedupe key
+with method and OAST id, spider query-parameter crawl priority with branch budget
+and skip-reason logs, and incremental finding persistence with a stable finding
+key for OAST redaction, safe exceptions and a 2s busy timeout.
+
 ## [0.7.2] - 2026-12-25
 
 Version alignment with `pentool` 0.7.2 (the `pentool update` CLI fix). No functional
