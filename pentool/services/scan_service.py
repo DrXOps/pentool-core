@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -90,48 +91,51 @@ def _persist_finding_now(db_path: str, finding: Any) -> bool:
 
     A short-lived sqlite3 connection commits the row while the scan is still
     running, so an interrupted/killed run keeps the findings found so far.
-    The row shape matches ``ScanEngine.save_findings``. Returns True when the
-    row was written.
+    The row shape matches ``ScanEngine.save_findings``. OAST redaction is
+    applied to a shallow copy for storage only: the live Finding stays
+    unmutated so its ``finding_key`` is identical in ``on_finding`` and in the
+    end-of-run de-dup check. Returns True when the row was written; any error
+    is caught so an incremental persistence problem never breaks the scanner
+    callback (the end-of-run save retries the finding).
     """
-    if not db_path:
-        return False
+    conn = None
     try:
+        if not db_path:
+            return False
+        storage_finding = copy.copy(finding)
         from pentool.modules.scanner.engine import _redact_finding_oast
 
-        _redact_finding_oast(finding)
-    except Exception:
-        logger.debug("ScanService: OAST redaction unavailable for incremental save", exc_info=True)
-    try:
-        conn = sqlite3.connect(db_path, timeout=15)
-    except sqlite3.Error:
-        logger.warning("ScanService: incremental finding save open failed", exc_info=True)
-        return False
-    try:
+        _redact_finding_oast(storage_finding)
+        # Write on the loop thread deliberately: the row must be visible before
+        # the next scan request (and before SIGTERM stops the run). A short
+        # 2s busy timeout bounds the worst-case wait under write-lock
+        # contention; on failure the end-of-run save persists the finding.
+        conn = sqlite3.connect(db_path, timeout=2.0)
         cur = conn.execute(
             _VULN_INSERT_SQL,
             (
-                finding.type,
-                finding.name,
-                finding.severity,
-                urlparse(finding.url).netloc or finding.url,
-                finding.url,
-                finding.parameter,
-                finding.payload,
-                finding.evidence,
-                finding.description,
-                finding.cwe,
-                finding.remediation,
-                finding.mitre_attack,
-                finding.request_raw,
-                finding.response_raw,
-                1 if finding.false_positive else 0,
-                finding.timestamp.isoformat(),
-                finding.scan_tab_uid,
-                finding.scan_session_id,
-                float(finding.ai_confidence or 0.0),
-                1 if finding.ai_false_positive else 0,
-                finding.ai_narrative or "",
-                finding.ai_model or "",
+                storage_finding.type,
+                storage_finding.name,
+                storage_finding.severity,
+                urlparse(storage_finding.url).netloc or storage_finding.url,
+                storage_finding.url,
+                storage_finding.parameter,
+                storage_finding.payload,
+                storage_finding.evidence,
+                storage_finding.description,
+                storage_finding.cwe,
+                storage_finding.remediation,
+                storage_finding.mitre_attack,
+                storage_finding.request_raw,
+                storage_finding.response_raw,
+                1 if storage_finding.false_positive else 0,
+                storage_finding.timestamp.isoformat(),
+                storage_finding.scan_tab_uid,
+                storage_finding.scan_session_id,
+                float(storage_finding.ai_confidence or 0.0),
+                1 if storage_finding.ai_false_positive else 0,
+                storage_finding.ai_narrative or "",
+                storage_finding.ai_model or "",
             ),
         )
         row_id = cur.lastrowid
@@ -139,13 +143,16 @@ def _persist_finding_now(db_path: str, finding: Any) -> bool:
         if row_id:
             finding.id = str(row_id)
         return True
-    except sqlite3.Error:
+    except Exception:
         logger.warning("ScanService: incremental finding save failed", exc_info=True)
-        with contextlib.suppress(sqlite3.Error):
-            conn.rollback()
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.rollback()
         return False
     finally:
-        conn.close()
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 @dataclass
