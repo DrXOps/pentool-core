@@ -156,6 +156,31 @@ def _link_cpu_work(raw: str, page_url: str, base_domain: str, respect_scope: boo
     return True, abs_url, norm
 
 
+def _is_query_link(url: str) -> bool:
+    """True when *url* carries a non-empty query string (``?param=value``)."""
+    try:
+        return bool(urlparse(url).query)
+    except Exception:
+        return "?" in url
+
+
+def _enqueue_crawl_url(queue: list[tuple[str, int]], url: str, depth: int) -> None:
+    """Enqueue *url* keeping query-parameter links ahead of plain ones.
+
+    Query links are the likely injection points, so they go to the front of the
+    frontier (FIFO among themselves). Plain links stay behind them in FIFO order
+    and still consume the remaining page budget.
+    """
+    entry = (url, depth)
+    if not _is_query_link(url):
+        queue.append(entry)
+        return
+    idx = 0
+    while idx < len(queue) and _is_query_link(queue[idx][0]):
+        idx += 1
+    queue.insert(idx, entry)
+
+
 def _bulk_links_cpu(cands, page_url: str, base_domain: str, respect_scope: bool) -> list[tuple[bool, str, str]]:
     """Batch link processing for ProcessPoolExecutor (avoids per-link IPC overhead)."""
     return [_link_cpu_work(c, page_url, base_domain, respect_scope) for c in cands]
@@ -725,6 +750,8 @@ class AsyncSpider:
                 # First parse robots.txt and sitemap.xml
                 await self._fetch_robots_sitemap(session, base_scheme, base_domain, result, visited, queue)
 
+                skipped_dedup = 0
+                skipped_filter = 0
                 while queue and not self._stop and len(visited) < self.max_pages:
                     # Take a batch of URLs for parallel processing
                     batch = []
@@ -732,8 +759,10 @@ class AsyncSpider:
                         url, depth = queue.pop(0)
                         norm = self._normalize_url(url)
                         if norm in visited:
+                            skipped_dedup += 1
                             continue
                         if self.respect_scope and not self._in_scope(url, base_domain):
+                            skipped_filter += 1
                             continue
                         visited.add(norm)
                         batch.append((url, depth))
@@ -758,13 +787,32 @@ class AsyncSpider:
                             for link in new_links:
                                 norm = self._normalize_url(link)
                                 if norm not in visited:
-                                    queue.append((link, depth + 1))
+                                    _enqueue_crawl_url(queue, link, depth + 1)
+                                else:
+                                    skipped_dedup += 1
+                self._log_skip_summary(queue, skipped_dedup, skipped_filter)
 
         # Deduplication
         result.pages = list(dict.fromkeys(result.pages))
         result.js_files = list(dict.fromkeys(result.js_files))
         result.total_requests = len(visited)
         return result
+
+    def _log_skip_summary(self, queue: list, skipped_dedup: int, skipped_filter: int) -> None:
+        """Log why links were dropped from the crawl frontier (cap/dedup/filter)."""
+        skipped_cap = len(queue)
+        if not (skipped_cap or skipped_dedup or skipped_filter):
+            return
+        sample = queue[0][0] if queue else ""
+        logger.info(
+            "AsyncSpider: skip log — budget cap: %d link(s) not crawled at max_pages=%d%s; "
+            "dedup: %d link(s); filter: %d link(s)",
+            skipped_cap,
+            self.max_pages,
+            f" (e.g. {sample})" if sample else "",
+            skipped_dedup,
+            skipped_filter,
+        )
 
     async def _resolve_scheme(
         self,
@@ -831,7 +879,7 @@ class AsyncSpider:
                             continue
                         norm = self._normalize_url(url)
                         if norm not in visited and self._in_scope(url, domain):
-                            queue.append((url, 1))
+                            _enqueue_crawl_url(queue, url, 1)
                             result.endpoints.append(
                                 SpiderEndpoint(
                                     url=url,
@@ -879,7 +927,7 @@ class AsyncSpider:
                             continue
                         norm = self._normalize_url(url)
                         if norm not in visited:
-                            queue.append((url, 1))
+                            _enqueue_crawl_url(queue, url, 1)
                             result.endpoints.append(
                                 SpiderEndpoint(
                                     url=url,
@@ -1064,14 +1112,19 @@ class AsyncSpider:
         semaphore: asyncio.Semaphore,
     ) -> None:
         """Crawl with Lightpanda JS rendering (fetch --dump html, no click-through)."""
+        skipped_dedup = 0
+        skipped_filter = 0
         while queue and not self._stop and len(visited) < self.max_pages:
             url, depth = queue.pop(0)
             if is_session_destructive_url(url):
+                skipped_filter += 1
                 continue
             norm = self._normalize_url(url)
             if norm in visited:
+                skipped_dedup += 1
                 continue
             if self.respect_scope and not self._in_scope(url, base_domain):
+                skipped_filter += 1
                 continue
             visited.add(norm)
 
@@ -1091,14 +1144,18 @@ class AsyncSpider:
 
             if depth < self.max_depth:
                 for link in links + js_links:
-                    if self._normalize_url(link) not in visited:
-                        queue.append((link, depth + 1))
+                    norm = self._normalize_url(link)
+                    if norm not in visited:
+                        _enqueue_crawl_url(queue, link, depth + 1)
+                    else:
+                        skipped_dedup += 1
 
             if self.on_progress:
                 self.on_progress(
                     len(visited),
                     min(self.max_pages, len(visited) + len(queue)),
                 )
+        self._log_skip_summary(queue, skipped_dedup, skipped_filter)
 
     # ── HTML parsing ─────────────────────────────────────────────────────────
 
@@ -1248,12 +1305,24 @@ class AsyncSpider:
             results = [_link_cpu_work(c, page_url, base_domain, respect_scope) for c in candidates]
 
         added: list[str] = []
+        skipped_filter = 0
+        skipped_dedup = 0
         for ok, abs_url, norm in results:
             if not ok:
+                skipped_filter += 1
                 continue
             if norm not in seen_links:
                 seen_links.add(norm)
                 added.append(abs_url)
+            else:
+                skipped_dedup += 1
+        if skipped_filter or skipped_dedup:
+            logger.debug(
+                "spider: skip log — filter: %d link(s), dedup: %d link(s) on %s",
+                skipped_filter,
+                skipped_dedup,
+                page_url,
+            )
         return added
 
     # ── JS endpoint extraction ────────────────────────────────────────────────

@@ -850,6 +850,7 @@ class ScanService(BaseService):
         unique: list[str] = []
         skipped_static = 0
         skipped_dedup = 0
+        skipped_template = 0
         skipped_scope = 0
         rules = self._scope_rules or list({(urlparse(u).netloc or "").lower() for u in all_scan_targets} - {""})
 
@@ -876,19 +877,27 @@ class ScanService(BaseService):
             tmpl = path_template(t)
             count = seen_templates.get(tmpl, 0)
             if t not in explicit_set and count >= self._MAX_VARIANTS_PER_TEMPLATE:
-                skipped_dedup += 1
+                skipped_template += 1
                 continue
             seen_exact.add(t)
             seen_templates[tmpl] = count + 1
             unique.append(t)
 
-        if skipped_static or skipped_dedup:
+        if skipped_static or skipped_dedup or skipped_template:
             self._log(
                 f"[dim]FILTER[/dim] Skipped [bold]{skipped_static}[/bold] static, "
-                f"[bold]{skipped_dedup}[/bold] duplicate templates (cap "
+                f"[bold]{skipped_dedup + skipped_template}[/bold] duplicate templates (cap "
                 f"{self._MAX_VARIANTS_PER_TEMPLATE} variants/template)"
             )
         total_scope = skipped_scope + self._scope_skipped
+        if skipped_static or skipped_dedup or skipped_template or total_scope:
+            logger.debug(
+                "ScanService: skip log — filter: %d static, %d out-of-scope; dedup: %d; template cap: %d",
+                skipped_static,
+                total_scope,
+                skipped_dedup,
+                skipped_template,
+            )
         if total_scope:
             self._log(f"[dim]SCOPE[/dim] skipped {total_scope} out-of-scope URL(s)")
         return unique
@@ -1109,9 +1118,7 @@ class ScanService(BaseService):
         try:
             explicit_targets = self._dedupe_urls(list(config.targets or []))
             explicit_set = set(explicit_targets)
-            extra_targets = [
-                u for u in self._dedupe_urls(list(all_scan_targets or [])) if u not in explicit_set
-            ]
+            extra_targets = [u for u in self._dedupe_urls(list(all_scan_targets or [])) if u not in explicit_set]
             extra_budget = max(0, 80 - len(explicit_targets))
             # Every explicit target must be probed for B2 status accuracy, even
             # when the target list is longer than the form-extraction budget.
